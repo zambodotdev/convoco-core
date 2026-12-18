@@ -16,17 +16,25 @@
  * Bridges the Fetch API to the same request handler the Node build
  * runs (worker/src/server.js is a mechanical transform of
  * src/server.js; see worker/README.md). State lives in the shared
- * Store: it hydrates from a KV snapshot on the isolate's first
- * request and writes through on every store.save(). Launch-scale
- * tradeoff, stated plainly: the snapshot is last-writer-wins across
- * isolates; the row-level D1 mapping in DEPLOYMENT.md is the scale
+ * Store: it RE-hydrates from the KV snapshot on EVERY request and
+ * writes through on every store.save(). Hydrating only on an
+ * isolate's first request — the original shape — meant an isolate
+ * served whatever state existed when it cold-started, for the rest
+ * of its life: rooms created minutes earlier were invisible
+ * (rooms/check said "available", context 404'd) and device codes and
+ * tokens, which the snapshot did not carry at all, existed on only
+ * the isolate that issued them (approve -> code_not_found). The
+ * production gate caught both on 2026-12-18; the snapshot now
+ * carries auth state and every request starts from the freshest
+ * durable copy. Launch-scale tradeoff, stated plainly: the snapshot
+ * is last-writer-wins across isolates under truly simultaneous
+ * writes; the row-level D1 mapping in DEPLOYMENT.md is the scale
  * step, and store.js remains the only state touchpoint either way.
  */
 import serverPkg from './server.js';
 
 const { handleRequest, configure, store } = serverPkg;
 
-let hydrated = null;
 const pendingWrites = [];
 
 async function hydrate(env) {
@@ -145,11 +153,25 @@ function coreMiss(request, pathname, res) {
   return false;
 }
 
+// Per-isolate request queue: hydration REPLACES the store's maps, so
+// two requests interleaving on one isolate (one hydrating while the
+// other is mid-handler, holding references the hydration just
+// orphaned) would silently lose the first request's writes. Chaining
+// requests makes hydrate -> handle -> flush atomic per isolate;
+// other isolates still serve in parallel.
+let requestChain = Promise.resolve();
+
 export default {
-  async fetch(request, env, ctx) {
+  fetch(request, env, ctx) {
+    const run = requestChain.then(() => handleOne(request, env, ctx));
+    requestChain = run.catch(() => {});
+    return run;
+  },
+};
+
+async function handleOne(request, env, ctx) {
     env = env || {};
-    if (!hydrated) hydrated = hydrate(env);
-    await hydrated;
+    await hydrate(env);
     const pathname = new URL(request.url).pathname;
     const armed = passthroughArmed(env, request);
     if (armed && staticFirst(request, pathname)) {
@@ -158,7 +180,34 @@ export default {
     }
     const bodyText = (request.method === 'GET' || request.method === 'HEAD') ? '' : await request.text();
     const res = toRes();
-    await handleRequest(toReq(request, bodyText), res);
+    // run_check fetches its sources over HTTP, and a legitimate source
+    // is the service's own documents (the connect document is the
+    // canonical example). A plain self-fetch would re-enter this
+    // Worker and queue BEHIND the very request waiting on it — a
+    // deadlock the per-isolate queue would otherwise guarantee. So
+    // while a request is being handled, own-origin GETs of non-API
+    // documents are served internally from the already-hydrated store
+    // (read-only handlers; no second hydration, no queue re-entry).
+    // Everything else uses the real fetch, untouched.
+    const realFetch = globalThis.fetch;
+    const selfOrigin = new URL(env.BASE_URL || request.url).origin;
+    globalThis.fetch = async (input, init) => {
+      try {
+        const u = new URL(typeof input === 'string' ? input : input.url);
+        const method = ((init && init.method) || (typeof input !== 'string' && input.method) || 'GET').toUpperCase();
+        if (method === 'GET' && u.origin === selfOrigin && !u.pathname.startsWith('/api/') && u.pathname !== '/mcp') {
+          const inner = toRes();
+          await handleRequest(toReq(new Request(u.toString(), { headers: (init && init.headers) || {} }), ''), inner);
+          return new Response(inner.bodyOut, { status: inner.statusCode, headers: inner.headersOut });
+        }
+      } catch (_) { /* fall through to the real fetch */ }
+      return realFetch(input, init);
+    };
+    try {
+      await handleRequest(toReq(request, bodyText), res);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
     if (pendingWrites.length) { const w = pendingWrites.splice(0); await Promise.allSettled(w); }
     if (armed && coreMiss(request, pathname, res)) {
       const originRes = await fetchOrigin(env, request);
@@ -168,5 +217,4 @@ export default {
       }
     }
     return new Response(res.bodyOut, { status: res.statusCode, headers: res.headersOut });
-  },
-};
+}
