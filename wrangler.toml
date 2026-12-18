@@ -30,12 +30,19 @@ routes = [
 
 [[kv_namespaces]]
 binding = "CONVOCO_KV"
-id = "12a8c78f7e354991a67b735c62f1a549"
+id = "<created at deploy: wrangler kv namespace create CONVOCO_KV>"
 
 [vars]
 BASE_URL = "https://convoco.tech"
 ALLOW_SIMULATE = "0"
 ALLOW_TEST_PAYMENTS = "0"
+PAYPAL_PLAN_ID = "P-5U4875009P1733714NMSHSZY"
 # X402_PAY_TO, X402_FACILITATOR_URL, PAYPAL_WEBHOOK_ID are read from the
 # Worker's env bindings (vars or secrets) — set as secrets alongside
 # PAYPAL_CLIENT_ID / PAYPAL_SECRET so nothing sensitive sits in the repo.
+# Anti-cheat (2026-12-18): live PayPal webhooks are verified against
+# PayPal's verify-webhook-signature API, which needs PAYPAL_WEBHOOK_ID +
+# PAYPAL_CLIENT_ID + PAYPAL_SECRET all set or NO live event is trusted.
+# PAYPAL_PLAN_ID (P-5U4875009P1733714NMSHSZY, the live Convoco plan) can
+# be set as a plain var: activations for any other plan are then ignored.
+# PAYPAL_API_BASE defaults to https://api-m.paypal.com.

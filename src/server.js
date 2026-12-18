@@ -32,7 +32,7 @@ const { issueReceipt, verifyReceipt } = require('./receipt');
 
 let BASE_URL = 'https://convoco.tech';
 let ALLOW_SIMULATE = false; // production posture: OFF unless the deploy explicitly enables it
-const CONFIG = { x402PayTo: '', x402FacilitatorUrl: '', paypalWebhookId: '', allowTestPayments: false };
+const CONFIG = { x402PayTo: '', x402FacilitatorUrl: '', paypalWebhookId: '', paypalClientId: '', paypalSecret: '', paypalPlanId: '', paypalApiBase: 'https://api-m.paypal.com', allowTestPayments: false };
 function configure(env) {
   if (!env) return;
   if (env.BASE_URL) BASE_URL = String(env.BASE_URL).replace(/\/$/, '');
@@ -41,6 +41,10 @@ function configure(env) {
   CONFIG.x402PayTo = env.X402_PAY_TO || '';
   CONFIG.x402FacilitatorUrl = env.X402_FACILITATOR_URL || '';
   CONFIG.paypalWebhookId = env.PAYPAL_WEBHOOK_ID || '';
+  CONFIG.paypalClientId = env.PAYPAL_CLIENT_ID || '';
+  CONFIG.paypalSecret = env.PAYPAL_SECRET || '';
+  CONFIG.paypalPlanId = env.PAYPAL_PLAN_ID || '';
+  CONFIG.paypalApiBase = env.PAYPAL_API_BASE || 'https://api-m.paypal.com';
 }
 const MANIFEST_VERSION = '1.0';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
@@ -96,6 +100,19 @@ function clearFails(key) { failBuckets.delete(key); }
 function clientKey(req) {
   return (req.socket && req.socket.remoteAddress) || req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || 'unknown';
 }
+/* Success-counting rate limiter for the surfaces failLimited cannot
+ * cover (it only counts failures): unauthenticated room creation and
+ * webhook ingress need a plain per-key budget on EVERY hit, so a flood
+ * costs the flooder a 429 instead of costing the service its store. */
+const hitBuckets = new Map(); // key -> { count, reset_at }
+function rateHit(key, limit, windowMs) {
+  const t = Date.now();
+  let b = hitBuckets.get(key);
+  if (!b || t > b.reset_at) { b = { count: 0, reset_at: t + windowMs }; hitBuckets.set(key, b); }
+  b.count += 1;
+  if (hitBuckets.size > 10000) hitBuckets.clear(); // crude memory bound
+  return b.count > limit;
+}
 function readBody(req) {
   return new Promise((resolve) => {
     let b = '';
@@ -146,7 +163,7 @@ function roomBySlug(slug) {
   return id ? store.rooms.get(id) : null;
 }
 function liveMeeting(roomId) {
-  for (const m of store.meetings.values()) if (m.room_id === roomId && m.status === 'live') return m;
+  for (const m of store.meetings.values()) if (m.room_id === roomId && (m.status === 'live' || m.status === 'joining')) return m;
   return null;
 }
 function logTool(meeting, entry) {
@@ -291,6 +308,7 @@ function manifestMarkdown(m) {
 
 async function toolGetRoomContext(ctx) {
   const room = ctx.room;
+  settleRoom(room); // reported counters are settled truth, not stale reads
   const grade = store.grades.get(`${room.room_id}::${ctx.token.agent_label}`) || null;
   return {
     host_display_name: room.host_display_name,
@@ -308,18 +326,96 @@ async function toolGetRoomContext(ctx) {
     } : null,
     speak_policy: 'speak_only_when_addressed_by_name',
     grade_of_record: grade ? { grade: grade.grade, tested_at: grade.tested_at } : null,
-    free_meetings_left: room.free_meetings_left,
+    free_meetings_left: effectiveFreeLeft(room),
     plan: planState(room),
   };
+}
+
+/* ---------------- entitlement: host pool, paid window ----------------
+ * Anti-cheat core (2026-12-18). Three rules the whole surface obeys:
+ *  1. The free allowance belongs to the HOST (normalized email), not
+ *     the room. Rooms are free to mint; a mailbox is not. A room's
+ *     effective free meetings left is min(its own counter, its host's
+ *     pool), and a counted meeting spends from both.
+ *  2. Paid is a WINDOW, not a flag: entitlement is active only while
+ *     now <= paid_through. A lapsed, expired, or refunded subscription
+ *     leaves plan='paid' in the record as history and grants nothing.
+ *  3. Counting and the 60-minute free cap are enforced by the server
+ *     on every interaction (settleMeeting), never at receipt time —
+ *     an agent that never asks for a receipt has still spent its
+ *     meetings, and a free meeting cannot be stretched past the cap
+ *     by simply not ending it. */
+function normalizeEmail(e) {
+  if (!e) return null;
+  const s = String(e).trim().toLowerCase();
+  const at = s.lastIndexOf('@');
+  if (at < 1 || at === s.length - 1) return null;
+  let local = s.slice(0, at);
+  let dom = s.slice(at + 1);
+  local = local.split('+')[0]; // plus-addressing is the same mailbox
+  if (dom === 'gmail.com' || dom === 'googlemail.com') { local = local.replace(/\./g, ''); dom = 'gmail.com'; }
+  return local + '@' + dom;
+}
+function hostPool(email, create) {
+  const key = normalizeEmail(email);
+  if (!key) return null;
+  let h = store.hosts.get(key);
+  if (!h && create) { h = { email: key, free_meetings_left: 3, created_at: now() }; store.hosts.set(key, h); }
+  return h || null;
+}
+function effectiveFreeLeft(room) {
+  if (!room.host_email) return room.free_meetings_left;
+  const pool = hostPool(room.host_email, true);
+  return pool ? Math.min(room.free_meetings_left, pool.free_meetings_left) : room.free_meetings_left;
+}
+function entitlementActive(room) {
+  if ((room.plan || 'free') !== 'paid') return false;
+  if (room.paid_through && Date.now() > new Date(room.paid_through).getTime()) return false;
+  return true;
+}
+
+const FREE_CAP_MS = 60 * 60 * 1000;
+/** §5.3 counting + the free cap, settled lazily and idempotently.
+ *  A meeting counts once — 5+ minutes with another human present —
+ *  and the spend lands the first time any interaction observes it
+ *  past that line, receipt or no receipt. A free-tier meeting still
+ *  live at the cap is ended by the service, at the cap, on the record.
+ *  A meeting on a paid-active room never spends free allowance. */
+function settleMeeting(m, room) {
+  if (!m || m.count_settled) return;
+  if (m.status !== 'live' && m.status !== 'ended') return;
+  const paid = entitlementActive(room);
+  if (!paid && m.status === 'live' && Date.now() - new Date(m.started_at).getTime() > FREE_CAP_MS) {
+    m.status = 'ended';
+    m.ended_at = new Date(new Date(m.started_at).getTime() + FREE_CAP_MS).toISOString();
+    m.ended_reason = 'free_meeting_cap';
+    logTool(m, { action: 'ended', detail: 'Free meeting reached the 60-minute cap; Convoco ended it server-side.', instructed_by: 'system', result: 'ended' });
+  }
+  if (m.status === 'live' && Date.now() - new Date(m.started_at).getTime() < 300 * 1000) return; // short of the counting line; may still cross it
+  const endMs = m.ended_at ? new Date(m.ended_at).getTime() : Date.now();
+  const durS = (endMs - new Date(m.started_at).getTime()) / 1000;
+  const otherHumans = (m.participants || []).filter((p) => p.role === 'host' || p.role === 'guest').length;
+  const due = durS >= 300 && otherHumans >= 1;
+  m.counted = !!(due && !paid);
+  if (m.counted) {
+    if (room.free_meetings_left > 0) room.free_meetings_left -= 1;
+    const pool = room.host_email ? hostPool(room.host_email, true) : null;
+    if (pool && pool.free_meetings_left > 0) pool.free_meetings_left -= 1;
+  }
+  m.count_settled = true;
+  store.save();
+}
+function settleRoom(room) {
+  for (const m of store.meetings.values()) if (m.room_id === room.room_id) settleMeeting(m, room);
 }
 
 /** Plan state as exposed to the connected agent (Brennan order: the
  *  meeting counter and plan state are protocol-visible, not hidden). */
 function planState(room) {
   return {
-    state: room.plan || 'free',
+    state: entitlementActive(room) ? 'paid' : 'free',
     free_meetings_total: 3,
-    free_meetings_left: room.free_meetings_left,
+    free_meetings_left: effectiveFreeLeft(room),
     free_meeting_cap_minutes: 60,
     price: { amount_usd: 29, currency: 'USD', interval: 'month', per: 'host' },
     guests: 'always free',
@@ -358,7 +454,7 @@ function buildUpgradeEvent(room) {
   return {
     type: 'upgrade_required',
     what_ran_out: 'free_meetings',
-    meetings_used: 3 - room.free_meetings_left,
+    meetings_used: 3 - effectiveFreeLeft(room),
     free_meetings_total: 3,
     price: { amount_usd: 29, currency: 'USD', interval: 'month', per: 'host', covers: 'one host, one room, one connected agent, every meeting; guests always free' },
     agent_pay_contract: `${BASE_URL}/agent-pay.json`,
@@ -394,6 +490,11 @@ async function toolJoinMeeting(ctx) {
   const pm = room.pending_meeting;
   if (!pm) return { error: 'no_pending_meeting', detail: 'The host has not set a meeting for this room yet.' };
   if (which !== 'pending') return { error: 'unsupported_meeting_selector', detail: 'Day one supports {"meeting": "pending"} only.' };
+  // Settle first: meetings this room already ran are counted (and a
+  // stale live meeting past the free cap is ended) before anyone is
+  // told there is allowance left. The counter moves on observation,
+  // not on the agent's politeness about asking for a receipt.
+  settleRoom(room);
   const live = liveMeeting(room.room_id);
   if (live) {
     // Idempotent rejoin: the SAME agent (same label, valid room token)
@@ -405,7 +506,7 @@ async function toolJoinMeeting(ctx) {
   // Paywall as a protocol event (§5.3 moment, Brennan order): meeting #4
   // never dead-ends — the agent receives the structured upgrade_required
   // event with both payment routes and the required user notification.
-  if ((room.plan || 'free') !== 'paid' && room.free_meetings_left <= 0) {
+  if (!entitlementActive(room) && effectiveFreeLeft(room) <= 0) {
     return { error: 'upgrade_required', event: buildUpgradeEvent(room) };
   }
   // Grade gate (§2.4): only full co-host and chat-and-share may start
@@ -422,12 +523,18 @@ async function toolJoinMeeting(ctx) {
     title: pm.title, platform: pm.platform, join_url: pm.join_url,
     host_display_name: room.host_display_name,
     expected_participants: pm.expected_participants || [],
-    status: 'live', started_at: now(), ended_at: null,
+    status: 'joining', started_at: now(), ended_at: null,
     transcript: [], events: [], tool_log: [], participants: [], receipt_id: null,
   };
-  const res = await plumbing.join(meeting, displayName);
-  if (res.status !== 'joined') return res; // waiting_room / blocked per §2.4 join outcomes
+  // Reserve the room synchronously, BEFORE the plumbing await: the
+  // in-process sim adapter never yields, but a real vendor join takes
+  // network time, and a second join landing during it must see this
+  // meeting — not an empty room it can also join.
   store.meetings.set(meeting.meeting_id, meeting);
+  let res;
+  try { res = await plumbing.join(meeting, displayName); } catch (e) { store.meetings.delete(meeting.meeting_id); throw e; }
+  if (res.status !== 'joined') { store.meetings.delete(meeting.meeting_id); return res; } // waiting_room / blocked per §2.4 join outcomes
+  meeting.status = 'live';
   logTool(meeting, { action: 'joined', detail: `Joined ${platformLabel(pm.platform)} meeting "${pm.title}" as ${displayName}`, instructed_by: 'host', result: 'joined' });
   return { status: 'joined', meeting_id: meeting.meeting_id, display_name: displayName };
 }
@@ -583,7 +690,12 @@ async function toolAdmitGuest(ctx) {
 }
 async function toolEndMeeting(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
-  if (m.status !== 'live') return { error: 'meeting_not_live' };
+  if (m.status !== 'live') {
+    // A meeting the service itself ended at the free cap is already
+    // ended — say so (and say why) instead of erroring the close-out.
+    if (m.status === 'ended' && m.ended_reason === 'free_meeting_cap') return { ended_at: m.ended_at, meeting_id: m.meeting_id, capped: true };
+    return { error: 'meeting_not_live' };
+  }
   // The end-instruction vocabulary is multilingual on purpose: the
   // guardrail listens for the host's own words (host role, 60s window),
   // and a host who ends the meeting in Spanish, Portuguese, French,
@@ -602,14 +714,14 @@ async function toolCloseAndIssueReceipt(ctx) {
   if (m.status !== 'ended') return { error: 'meeting_not_ended', detail: 'Call end_meeting first (host instruction required); the receipt issues from the ended meeting\'s log.' };
   if (m.receipt_id) { const existing = store.receipts.get(m.receipt_id); return { receipt: existing }; }
   const room = ctx.room;
-  // Meeting counter (§5.3): counts once, at minute 5, agent live with >=1 other human.
-  const durS = (new Date(m.ended_at) - new Date(m.started_at)) / 1000;
-  const otherHumans = m.participants.filter((p) => p.role === 'host' || p.role === 'guest').length;
-  const counted = durS >= 300 && otherHumans >= 1;
-  if (counted && room.free_meetings_left > 0) room.free_meetings_left -= 1;
+  // Meeting counter (§5.3): settled here if no earlier interaction
+  // settled it — the spend happened at minute 5 either way; the
+  // receipt reports it, it does not create it.
+  settleMeeting(m, room);
+  const counted = !!m.counted;
   const receipt = issueReceipt({
     receiptId: rid('rcpt_'), room, meeting: m, log: m.tool_log,
-    freeMeetingsLeft: room.free_meetings_left, baseUrl: BASE_URL, issuedAt: now(),
+    freeMeetingsLeft: effectiveFreeLeft(room), baseUrl: BASE_URL, issuedAt: now(),
     toolVersion: MANIFEST_VERSION,
   });
   m.receipt_id = receipt.receipt_id; m.counted = counted;
@@ -648,6 +760,13 @@ async function dispatchTool(name, ctx) {
     if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) {
       return { http: 400, body: { error: 'invalid_input', detail: `${name} requires a non-empty "${f}".` } };
     }
+  }
+  // Entitlement upkeep on every meeting-scoped call: the §5.3 count
+  // and the 60-minute free cap are settled by observation, so neither
+  // depends on the agent ever asking for a receipt or ending politely.
+  if (ctx.params && ctx.params.meeting_id && ctx.room) {
+    const m = store.meetings.get(ctx.params.meeting_id);
+    if (m && m.room_id === ctx.room.room_id) settleMeeting(m, ctx.room);
   }
   const out = await t.handler(ctx);
   if (out && out.error) {
@@ -771,7 +890,11 @@ function settleX402(room, via) {
 async function activateRoom(req, room) {
   const a = authAgent(req, room.room_id);
   if (a.error) return { status: a.status, body: { error: a.error } };
-  if ((room.plan || 'free') === 'paid') return { status: 200, body: { status: 'already_paid', plan: planState(room) } };
+  // A lapsed paid window is NOT already_paid: the room owes again.
+  if (entitlementActive(room)) return { status: 200, body: { status: 'already_paid', plan: planState(room) } };
+  // Proof-guessing economics: failed proofs are budgeted per room+caller.
+  const actKey = 'activate:' + room.room_id + ':' + clientKey(req);
+  if (failLimited(actKey, 20, 10 * 60 * 1000)) return { status: 429, body: { error: 'rate_limited', detail: 'Too many failed activation attempts for this room. Slow down.' } };
   const proofHeader = req.headers['x-payment'];
   if (proofHeader) {
     let proof = null;
@@ -783,15 +906,33 @@ async function activateRoom(req, room) {
     if (proof && proof.mode === 'live') {
       const fac = CONFIG.x402FacilitatorUrl;
       if (!fac) return { status: 501, body: { error: 'facilitator_not_configured', detail: 'Live x402 settlement verifies through the service\'s facilitator (X402_FACILITATOR_URL). It is not configured on this deployment, so no live proof can settle. The room is NOT marked paid.' } };
+      // Single-use discipline: an x402 exact-scheme authorization is
+      // spendable exactly once, by nonce. No nonce -> nothing to make
+      // single-use -> refuse. A nonce this service already settled ->
+      // refuse before any facilitator call.
+      const auth = (proof.payload && proof.payload.authorization) || proof.authorization || {};
+      const nonce = auth.nonce || proof.nonce || null;
+      if (!nonce) { noteFail(actKey, 10 * 60 * 1000); return { status: 400, body: { error: 'invalid_payment_proof', detail: 'A live x402 proof must carry its payment authorization nonce; without it the payment cannot be made single-use, so it cannot settle a room.' } }; }
+      if (store.usedPaymentNonces.has(nonce)) { noteFail(actKey, 10 * 60 * 1000); return { status: 409, body: { error: 'payment_already_used', detail: 'This payment authorization already settled a room. x402 authorizations are single-use: pay again for another room or month.' } }; }
       try {
         const v = await fetch(`${fac.replace(/\/$/, '')}/verify`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payment: proof, requirements: x402Requirements(room) }) });
         const vj = await v.json().catch(() => ({}));
-        if (v.ok && vj.isValid) { settleX402(room, 'x402'); return { status: 200, body: { status: 'paid', activation: { route: 'x402', one_shot: true, auto_renewing: false, paid_at: room.paid_at, paid_through: room.paid_through }, plan: planState(room) } }; }
-        return { status: 402, body: { error: 'settlement_not_verified', detail: 'The facilitator did not verify this payment; the room is not marked paid.' } };
+        if (!(v.ok && vj.isValid)) { noteFail(actKey, 10 * 60 * 1000); return { status: 402, body: { error: 'settlement_not_verified', detail: 'The facilitator did not verify this payment; the room is not marked paid.' } }; }
+        // Verify alone takes no money: an unverified-then-never-settled
+        // authorization could be re-presented room after room. The room
+        // is marked paid only after the facilitator SETTLES, and the
+        // nonce is burned in the same step.
+        const s = await fetch(`${fac.replace(/\/$/, '')}/settle`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payment: proof, requirements: x402Requirements(room) }) });
+        const sj = await s.json().catch(() => ({}));
+        if (!(s.ok && sj.success === true)) { noteFail(actKey, 10 * 60 * 1000); return { status: 402, body: { error: 'settlement_failed', detail: 'The facilitator verified the payment but did not settle it; the room is not marked paid.' } }; }
+        store.usedPaymentNonces.set(nonce, { room_id: room.room_id, at: now(), tx: sj.transaction || null });
+        settleX402(room, 'x402');
+        return { status: 200, body: { status: 'paid', activation: { route: 'x402', one_shot: true, auto_renewing: false, paid_at: room.paid_at, paid_through: room.paid_through, tx: sj.transaction || null }, plan: planState(room) } };
       } catch (e) {
         return { status: 502, body: { error: 'facilitator_unreachable', detail: e.message } };
       }
     }
+    noteFail(actKey, 10 * 60 * 1000);
     return { status: 400, body: { error: 'invalid_payment_proof' } };
   }
   return {
@@ -983,6 +1124,105 @@ function openApiDoc() {
   };
 }
 
+/* ------------------------------ PayPal webhook trust ------------------------------
+ * A webhook body is a CLAIM, not evidence. Live events are applied
+ * only after PayPal's own verify-webhook-signature API confirms the
+ * transmission (PAYPAL_API_BASE is configurable for the sandbox host
+ * and for tests). Processed event ids are ledgered: a replayed
+ * delivery — even a genuine one — is inert. Activations bind to the
+ * plan this service sells (PAYPAL_PLAN_ID) when configured. */
+async function verifyPaypalWebhook(req, event) {
+  const base = (CONFIG.paypalApiBase || 'https://api-m.paypal.com').replace(/\/$/, '');
+  try {
+    const tokRes = await fetch(`${base}/v1/oauth2/token`, {
+      method: 'POST',
+      headers: { authorization: 'Basic ' + btoa(`${CONFIG.paypalClientId}:${CONFIG.paypalSecret}`), 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'grant_type=client_credentials',
+    });
+    if (!tokRes.ok) return { ok: false, reason: 'paypal_auth_failed' };
+    const tok = await tokRes.json().catch(() => ({}));
+    if (!tok.access_token) return { ok: false, reason: 'paypal_auth_failed' };
+    const vRes = await fetch(`${base}/v1/notifications/verify-webhook-signature`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tok.access_token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transmission_id: req.headers['paypal-transmission-id'] || null,
+        transmission_time: req.headers['paypal-transmission-time'] || null,
+        cert_url: req.headers['paypal-cert-url'] || null,
+        auth_algo: req.headers['paypal-auth-algo'] || null,
+        transmission_sig: req.headers['paypal-transmission-sig'] || null,
+        webhook_id: CONFIG.paypalWebhookId,
+        webhook_event: event,
+      }),
+    });
+    const vj = await vRes.json().catch(() => ({}));
+    return { ok: vRes.ok && vj.verification_status === 'SUCCESS', reason: vj.verification_status || `http_${vRes.status}` };
+  } catch (e) {
+    return { ok: false, reason: 'verify_unreachable: ' + e.message };
+  }
+}
+
+/** Which room an event concerns. Live events resolve ONLY through
+ *  fields PayPal itself put in the signed body (custom_id, set from
+ *  the room slug at checkout) or through a subscription id this
+ *  service already holds. room_slug is a test-mode field only. */
+function resolveWebhookRoom(b, live) {
+  const res = b.resource || {};
+  if (!live && b.room_slug) { const r = roomBySlug(b.room_slug); if (r) return r; }
+  if (res.custom_id) { const r = roomBySlug(res.custom_id); if (r) return r; }
+  const agreement = res.billing_agreement_id || null;
+  if (agreement) { for (const r of store.rooms.values()) if (r.subscription && r.subscription.id === agreement) return r; }
+  return null;
+}
+
+/** Apply one verified (or test-mode) event. Entitlement deaths are
+ *  first-class: expiry and refund end the paid window NOW; cancel and
+ *  suspension run to the end of the paid period, as the copy promises
+ *  and as entitlementActive() enforces. */
+function applyWebhookEvent(room, type, b) {
+  const res = b.resource || {};
+  if (type === 'BILLING.SUBSCRIPTION.ACTIVATED' || type === 'BILLING.SUBSCRIPTION.CREATED') {
+    // One room, one subscription (agent-pay.json rule): a second
+    // subscription for an already-paid room is recorded, never stacked.
+    room.plan = 'paid'; room.paid_at = room.paid_at || now(); room.paid_via = 'paypal_subscription';
+    room.subscription = { status: 'active', id: res.id || b.subscription_id || null, since: (room.subscription && room.subscription.since) || now() };
+    // The current paid period ends at PayPal's next billing time when
+    // the event carries it; otherwise one month from this activation.
+    room.paid_through = (res.billing_info && res.billing_info.next_billing_time) || oneMonthFrom(now());
+    return 'room_marked_paid';
+  }
+  if (type === 'BILLING.SUBSCRIPTION.CANCELLED') {
+    if (room.subscription) { room.subscription.status = 'cancelled'; room.subscription.cancel_at_period_end = true; }
+    return 'subscription_cancelled';
+  }
+  if (type === 'BILLING.SUBSCRIPTION.PAYMENT_FAILED') {
+    // Renewal failure: record it, keep the room paid through the end of
+    // the paid period (no instant cutoff), and surface the
+    // renewal_failed handoff in plan state so the connected agent can
+    // hand its human the fix-it link instead of discovering a dead room.
+    if (room.subscription) { room.subscription.status = 'payment_failed'; room.subscription.payment_failed_at = now(); }
+    return 'renewal_failure_recorded';
+  }
+  if (type === 'BILLING.SUBSCRIPTION.SUSPENDED') {
+    // PayPal suspends after dunning fails: the status is on the record
+    // and the paid window still ends at paid_through — no grace beyond it.
+    if (room.subscription) { room.subscription.status = 'suspended'; room.subscription.suspended_at = now(); }
+    return 'subscription_suspended';
+  }
+  if (type === 'BILLING.SUBSCRIPTION.EXPIRED') {
+    if (room.subscription) room.subscription.status = 'expired';
+    room.plan = 'free'; room.paid_through = now();
+    return 'subscription_expired_entitlement_ended';
+  }
+  if (type === 'PAYMENT.SALE.REFUNDED' || type === 'PAYMENT.CAPTURE.REFUNDED') {
+    // Money back = access back, immediately.
+    if (room.subscription) room.subscription.status = 'refunded';
+    room.plan = 'free'; room.paid_through = now();
+    return 'refund_entitlement_ended';
+  }
+  return 'ignored';
+}
+
 /* ------------------------------ HTTP routing ------------------------------ */
 
 async function handleRequest(req, res) {
@@ -1087,10 +1327,22 @@ async function handleRequest(req, res) {
 
     // Host endpoints (local build: X-Host-Key; production: host session — DEPLOYMENT.md)
     if (req.method === 'POST' && path === '/api/v1/rooms') {
+      // Room creation is unauthenticated by design (the claim door), so
+      // it carries a budget: unlimited rooms are fine for a host, but a
+      // flood from one address or an unbounded stack under one mailbox
+      // is a farming pattern, not usage.
+      if (rateHit('create:' + clientKey(req), 30, 10 * 60 * 1000)) return send(res, 429, { error: 'rate_limited', detail: 'Too many rooms created from this address in a short window. Slow down.' });
       const b = await readBody(req);
       const slug = String(b.slug || '').toLowerCase();
       if (!/^[a-z0-9]([a-z0-9-]{1,28}[a-z0-9])?$/.test(slug)) return send(res, 400, { error: 'invalid_room_name', detail: '3-30 chars, lowercase letters, numbers, hyphens; not starting or ending with a hyphen.' });
       if (store.roomsBySlug.has(slug)) return send(res, 409, { error: 'name_taken' });
+      const emailKey = normalizeEmail(b.host_email);
+      if (emailKey) {
+        let held = 0;
+        for (const r of store.rooms.values()) if (normalizeEmail(r.host_email) === emailKey) held++;
+        if (held >= 25) return send(res, 429, { error: 'room_limit', detail: 'This host already holds the maximum number of rooms.' });
+        hostPool(b.host_email, true); // the free allowance binds to this mailbox from the first room on
+      }
       const room = {
         room_id: rid('room_'), slug, host_display_name: String(b.host_display_name || slug),
         host_email: b.host_email || null, host_key: tok(),
@@ -1158,6 +1410,7 @@ async function handleRequest(req, res) {
       }
       if (req.method === 'GET' && rest === 'plan') {
         const a = authAgent(req, room.room_id); if (a.error) return send(res, a.status, { error: a.error });
+        settleRoom(room); // plan reads settle first, like every other surface
         const plan = planState(room);
         if (plan.state !== 'paid' && plan.free_meetings_left <= 0) return send(res, 402, { plan, event: buildUpgradeEvent(room) });
         return send(res, 200, { plan });
@@ -1178,48 +1431,41 @@ async function handleRequest(req, res) {
     }
 
     // PayPal webhook — activation verification (PAYMENT-RAILS §7).
-    // Production seam: verify the webhook signature with PayPal
-    // (PAYPAL_WEBHOOK_ID + /v1/notifications/verify-webhook-signature)
-    // BEFORE trusting any event; the Secret lives server-side only.
-    // Test mode accepts {"mode":"test", ...} events so the flow is provable.
+    // A webhook body is a claim, not evidence: live events are applied
+    // ONLY after PayPal's verify-webhook-signature API confirms the
+    // transmission; processed event ids are ledgered so replays are
+    // inert; activations bind to the plan this service sells
+    // (PAYPAL_PLAN_ID) when configured. The Secret lives server-side
+    // only. Test mode accepts {"mode":"test", ...} events so the flow
+    // is provable, and only under ALLOW_TEST_PAYMENTS=1.
     if (req.method === 'POST' && path === '/api/v1/paypal/webhook') {
+      if (rateHit('webhook:' + clientKey(req), 120, 60 * 1000)) return send(res, 429, { error: 'rate_limited' });
       const b = await readBody(req);
-      if (b.mode !== 'test' && !CONFIG.paypalWebhookId) {
-        return send(res, 501, { error: 'webhook_verification_not_configured', detail: 'PAYPAL_WEBHOOK_ID is not set; live PayPal events cannot be verified yet, so none are trusted.' });
+      const testMode = b.mode === 'test';
+      if (testMode && !CONFIG.allowTestPayments) return send(res, 404, { error: 'not_found' });
+      if (!testMode) {
+        if (!CONFIG.paypalWebhookId || !CONFIG.paypalClientId || !CONFIG.paypalSecret) {
+          return send(res, 501, { error: 'webhook_verification_not_configured', detail: 'Live PayPal events are trusted only after signature verification, which needs PAYPAL_WEBHOOK_ID, PAYPAL_CLIENT_ID, and PAYPAL_SECRET on this deployment. Without them, none are trusted.' });
+        }
+        const verdict = await verifyPaypalWebhook(req, b);
+        if (!verdict.ok) return send(res, 401, { error: 'webhook_signature_invalid', detail: `PayPal signature verification did not pass (${verdict.reason}); the event was not applied.` });
       }
-      if (b.mode === 'test' && !CONFIG.allowTestPayments) return send(res, 404, { error: 'not_found' });
+      const eventId = typeof b.id === 'string' && b.id ? b.id : null;
+      if (eventId && store.webhookEvents.has(eventId)) {
+        return send(res, 200, { received: true, duplicate: true, action: 'duplicate_ignored' });
+      }
       const type = b.event_type || '';
-      const slug = b.room_slug || (b.resource && b.resource.custom_id) || null;
-      const room = slug ? roomBySlug(slug) : null;
-      if (!room) return send(res, 200, { received: true, matched_room: false });
-      if (type === 'BILLING.SUBSCRIPTION.ACTIVATED' || type === 'BILLING.SUBSCRIPTION.CREATED') {
-        // One room, one subscription (agent-pay.json rule): a second
-        // subscription for an already-paid room is recorded, never stacked.
-        room.plan = 'paid'; room.paid_at = room.paid_at || now(); room.paid_via = 'paypal_subscription';
-        room.subscription = { status: 'active', id: (b.resource && b.resource.id) || b.subscription_id || null, since: now() };
-        // The current paid period ends at PayPal's next billing time when
-        // the event carries it; otherwise one month from this activation.
-        // A concrete date (never null on a paid subscription room) is what
-        // makes "room kept until the paid month ends" checkable in plan
-        // state and in the cancel response's room_kept_until.
-        room.paid_through = (b.resource && b.resource.billing_info && b.resource.billing_info.next_billing_time) || oneMonthFrom(now());
-        store.save();
-        return send(res, 200, { received: true, matched_room: true, action: 'room_marked_paid', plan: planState(room) });
+      const room = resolveWebhookRoom(b, !testMode);
+      if (eventId) store.webhookEvents.set(eventId, { at: now(), event_type: type, room_id: room ? room.room_id : null });
+      if (!room) { store.save(); return send(res, 200, { received: true, matched_room: false }); }
+      if (!testMode && (type === 'BILLING.SUBSCRIPTION.ACTIVATED' || type === 'BILLING.SUBSCRIPTION.CREATED')) {
+        const expectedPlan = CONFIG.paypalPlanId || null;
+        const eventPlan = (b.resource && b.resource.plan_id) || null;
+        if (expectedPlan && eventPlan !== expectedPlan) { store.save(); return send(res, 200, { received: true, matched_room: true, action: 'ignored_plan_mismatch', event_plan: eventPlan }); }
       }
-      if (type === 'BILLING.SUBSCRIPTION.CANCELLED') {
-        if (room.subscription) { room.subscription.status = 'cancelled'; room.subscription.cancel_at_period_end = true; store.save(); }
-        return send(res, 200, { received: true, matched_room: true, action: 'subscription_cancelled' });
-      }
-      if (type === 'BILLING.SUBSCRIPTION.PAYMENT_FAILED') {
-        // Renewal failure: record it, keep the room paid through the end of
-        // the paid period (no instant cutoff), and surface the
-        // renewal_failed handoff in plan state so the connected agent can
-        // hand its human the fix-it link (agent-pay contract, reason
-        // renewal_failed) instead of discovering a dead room.
-        if (room.subscription) { room.subscription.status = 'payment_failed'; room.subscription.payment_failed_at = now(); store.save(); }
-        return send(res, 200, { received: true, matched_room: true, action: 'renewal_failure_recorded', plan: planState(room) });
-      }
-      return send(res, 200, { received: true, matched_room: true, action: 'ignored', event_type: type });
+      const action = applyWebhookEvent(room, type, b);
+      store.save();
+      return send(res, 200, { received: true, matched_room: true, action, plan: planState(room), event_type: type });
     }
 
     // Meeting tool routes (HTTPS twins)
@@ -1319,7 +1565,7 @@ async function handleRequest(req, res) {
       if (!room) return send(res, 404, { error: 'room_not_found' });
       const headline = reason === 'renewal_failed' ? 'A renewal payment did not go through.' : 'Your 3 free meetings are done.';
       const lead = reason === 'renewal_failed' ? 'Your renewal failed — update payment to keep your agent joining.' : 'Your agent ran your 3 free meetings in this room and hit the limit. One tap below and it is back in your next meeting. After you pay, head back to your room.';
-      const inner = `<p class="muted">Room: convoco.tech/${esc(room.slug)}</p><h1>${esc(headline)}</h1><p>${esc(lead)}</p><div class="card"><p style="margin-top:0">Every one of them, your agent ran the room. Keep it: $29/month USD, charged today, renews automatically on this date each month until you cancel. Tax may apply. Cancel anytime in one tap in your room — you keep the room until the paid month ends.</p><p>Payment order on this sheet: Apple Pay, Google Pay, card, PayPal.</p><button>Keep my room — $29/month</button></div><p class="muted">Plan state now: ${esc(room.plan || 'free')} · Free meetings left: ${esc(room.free_meetings_left)}</p>`;
+      const inner = `<p class="muted">Room: convoco.tech/${esc(room.slug)}</p><h1>${esc(headline)}</h1><p>${esc(lead)}</p><div class="card"><p style="margin-top:0">Every one of them, your agent ran the room. Keep it: $29/month USD, charged today, renews automatically on this date each month until you cancel. Tax may apply. Cancel anytime in one tap in your room — you keep the room until the paid month ends.</p><p>Payment order on this sheet: Apple Pay, Google Pay, card, PayPal.</p><button>Keep my room — $29/month</button></div><p class="muted">Plan state now: ${esc(entitlementActive(room) ? 'paid' : 'free')} · Free meetings left: ${esc(effectiveFreeLeft(room))}</p>`;
       return send(res, 200, pageShell('Convoco — keep your room', inner), 'html');
     }
 
