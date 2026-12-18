@@ -48,6 +48,13 @@ const env = {
     async put(k, v) { kvData.set(k, String(v)); },
   },
 };
+// Vendor plumbing passthrough (vendor lane, 2026-12-18): forward the
+// plumbing selection + vendor config when the operator sets them, so
+// the Worker build's Recall adapter can be rehearsed under the harness
+// exactly as production bindings would drive it.
+for (const k of ['PLUMBING_ADAPTER', 'RECALL_API_KEY', 'RECALL_REGION', 'RECALL_API_BASE', 'PLUMBING_INGEST_SECRET', 'PLUMBING_TTS_PROVIDER', 'DEEPGRAM_API_KEY', 'RECALL_ZOOM_USER_EMAIL', 'RECALL_ZOOM_OBF_TOKEN_URL', 'RECALL_ZOOM_ZAK_URL', 'RECALL_JOIN_TIMEOUT_MS']) {
+  if (process.env[k] !== undefined) env[k] = process.env[k];
+}
 env.CONVOCO_STATE = makeFakeStateNamespace(workerMod.ConvocoState, env);
 
 const server = http.createServer(async (req, res) => {

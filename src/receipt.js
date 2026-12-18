@@ -348,10 +348,55 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       envelope_note: 'The meeting metadata, the coverage statement, and the entries projection on this container are Convoco envelope fields, outside the AER-1 artifacts. Each AER-1 receipt commits only to its own {tool, inputs, output} payload.',
     },
     verify_url: `${baseUrl}/receipts/${receiptId}`,
+    guest_view: {
+      url: `${baseUrl}/receipts/${receiptId}/guest`,
+      is: 'A guest-shaped rendering of this same sealed container, computed from the public fields of this container at read time, never a second artifact. It carries nothing this container does not already publish: the meeting title, platform and times, the host first name and agent label, the entries without their instruction internals (no instructed_by, instruction channel or line, or grade stamps), and the wrap under its own label, unchanged. Its verification state is this container\'s, recomputed the same way, so a copy that fails here fails there identically.',
+    },
     how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash, or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
     free_meetings_left_after_this_one: freeMeetingsLeft,
     issued_at: issuedAt,
   };
+}
+
+/* ================= the guest view (Gap B, the guest takeaway) =================
+ * A projection of the public container, built ONLY from fields the
+ * container itself publishes — a framing, not a new disclosure. The
+ * entries lose their instruction internals (instructed_by,
+ * instruction_channel, instruction_line, grade): a guest sees what
+ * the agent did, not the host's private instruction lines. The wrap
+ * rides under its own provenance label, unchanged. No host email, no
+ * join_url, no token exists anywhere in a container, so none can
+ * exist here; the guest-view test diffs this projection's field set
+ * against the public container's and sweeps it for secrets anyway. */
+const GUEST_ENTRY_KEYS = ['ts', 'action', 'detail', 'target_url', 'result'];
+const GUEST_WRAP_KEYS = ['kind', 'label', 'note', 'submitted_by', 'submitted_at', 'revision', 'wrap_hash', 'summary', 'decisions', 'action_items'];
+
+function guestProjection(r) {
+  if (!r || typeof r !== 'object') return null;
+  const pick = (obj, keys) => {
+    const out = {};
+    for (const k of keys) if (obj && obj[k] !== undefined && obj[k] !== null) out[k] = obj[k];
+    return out;
+  };
+  const g = {
+    receipt_id: r.receipt_id,
+    meeting: pick(r.meeting, ['title', 'platform', 'started_at', 'ended_at']),
+    host: r.host,
+    agent_label: r.agent_label,
+    entries: (Array.isArray(r.entries) ? r.entries : []).map((e) => pick(e, GUEST_ENTRY_KEYS)),
+  };
+  if (r.wrap) g.wrap = pick(r.wrap, GUEST_WRAP_KEYS);
+  g.verify_url = r.verify_url;
+  g.issued_at = r.issued_at;
+  return g;
+}
+
+/** The host's first name, for the guest page's framing and its door:
+ *  the meeting's own fact, never more of the name than the first word
+ *  the container publishes. */
+function hostFirstName(r) {
+  const h = String((r && r.host) || '').trim();
+  return h ? h.split(/\s+/)[0] : 'your host';
 }
 
 /* ================= AER-1 verification (kit-parity checks) ================= */
@@ -548,6 +593,8 @@ module.exports = {
   base64DecodeStrict,
   mintEntryReceipt,
   issueReceipt,
+  guestProjection,
+  hostFirstName,
   verifyAer1Receipt,
   verifyReceipt,
   wrapHashOf,

@@ -78,7 +78,7 @@ harness.stderr.on('data', (d) => { harnessLog += d; });
     process.exit(1);
   }
   const summary = clientOut.trim().split('\n').pop();
-  check('agent client passes against the Worker build (same 57-check suite)', /57\/57 checks passed/.test(clientOut), summary);
+  check('agent client passes against the Worker build (same 61-check suite)', /61\/61 checks passed/.test(clientOut), summary);
   let verifyOut = '';
   try {
     verifyOut = execFileSync('node', ['test/verify-receipt.js', 'test/output/receipt.json'], { cwd: coreDir }).toString();
