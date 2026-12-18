@@ -11,14 +11,23 @@ name = "convoco-core"
 main = "src/index.mjs"
 compatibility_date = "2026-12-01"
 
-# Dynamic surface only. Everything else (/, /connect, /price, /upgrade,
-# the marketing pages) stays on GitHub Pages. /upgrade is deliberately
-# NOT routed: the bundle's PayPal sheet owns that URL; the service's
-# /upgrade render is the local/test twin.
+# Route legality (2026-12-18): Cloudflare patterns allow a wildcard
+# only at the start of the hostname and the end of the path, so the
+# per-room shapes /<room>/agent and /<room>/connect (a variable
+# segment followed by a fixed suffix) have NO legal pattern of their
+# own — the old "convoco.tech/*/agent" was rejected at deploy time
+# (code 10022). The catch-all at the bottom is the only legal pattern
+# that reaches the per-room paths; the named prefixes above it win
+# for their own paths (most specific match wins). The catch-all is
+# safe because the Worker passes every request the core does not own
+# through to the GitHub Pages origin untouched (see src/index.mjs,
+# "origin pass-through"): /, /upgrade (the bundle's PayPal sheet owns
+# that URL in production; the service's /upgrade render is the
+# local/test twin), the browser view of /agent, and every static
+# page serve byte-identical through it.
 routes = [
   { pattern = "convoco.tech/agent", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/agent/*", zone_name = "convoco.tech" },
-  { pattern = "convoco.tech/*/agent", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/api/*", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/mcp", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/receipts/*", zone_name = "convoco.tech" },
@@ -26,6 +35,7 @@ routes = [
   { pattern = "convoco.tech/agent-pay.json", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/device", zone_name = "convoco.tech" },
   { pattern = "convoco.tech/device/*", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/*", zone_name = "convoco.tech" },
 ]
 
 [[kv_namespaces]]

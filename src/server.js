@@ -1245,6 +1245,19 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'GET' && path === '/') return send(res, 200, { product: 'Convoco agent surface', manifest_locator: `${BASE_URL}/agent`, well_known: `${BASE_URL}/.well-known/convoco.json`, plumbing_adapter: plumbing.name });
 
+    // Homepage availability check — the claim form's live name check.
+    // States use the homepage's own vocabulary (available | taken); a
+    // name with no room behind it is available, and the claim step
+    // itself records the hold. Without this route the core's JSON 404
+    // parses cleanly in the homepage's fetch and its fallback branch
+    // reports every name as taken (funnel audit, 2026-12-18).
+    if (req.method === 'GET' && path === '/api/rooms/check') {
+      if (rateHit('roomcheck:' + clientKey(req), 60, 10 * 60 * 1000)) return send(res, 429, { error: 'rate_limited' });
+      const name = String(url.searchParams.get('name') || '').toLowerCase().trim();
+      if (!/^[a-z0-9]([a-z0-9-]{1,28}[a-z0-9])?$/.test(name)) return send(res, 200, { name, state: 'invalid' });
+      return send(res, 200, { name, state: store.roomsBySlug.has(name) ? 'taken' : 'available' });
+    }
+
     // Per-room manifest
     if (req.method === 'GET' && seg.length === 2 && seg[1] === 'agent') {
       const room = roomBySlug(seg[0]);
@@ -1253,6 +1266,35 @@ async function handleRequest(req, res) {
       const m = buildManifest(room);
       if ((req.headers.accept || '').includes('text/markdown')) return send(res, 200, manifestMarkdown(m), 'text');
       return send(res, 200, m);
+    }
+
+    // Host room page — the grade of record lives at this URL (the
+    // self-test report names it), and it is where the host watches
+    // their agent arrive and finds their receipts. Non-secret data
+    // only: the manifest is public, the grade is public, receipts are
+    // public. No host email, no meeting join link, no tokens —
+    // fetching this page grants nothing (funnel audit, 2026-12-18).
+    if (req.method === 'GET' && seg.length === 2 && seg[1] === 'connect') {
+      const room = roomBySlug(seg[0]);
+      if (!room) return send(res, 404, { error: 'room_not_found', detail: 'That room name isn\'t claimed yet.' });
+      const plan = planState(room);
+      const grades = [];
+      for (const g of store.grades.values()) if (g.room_id === room.room_id) grades.push(g);
+      const agents = grades.map((g) => `<div class="card"><p style="margin:0"><span class="lime" style="font-weight:700">${esc(g.agent_label)}</span> · grade of record: <strong>${esc(g.grade)}</strong></p><p class="muted" style="margin:6px 0 0">Tested ${esc(g.tested_at)} · grade holds until ${esc(g.expires_at)}</p></div>`).join('');
+      const roomReceipts = [...store.receipts.values()].filter((r) => r.room_id === room.room_id).slice(-10).reverse()
+        .map((r) => `<p style="margin:0 0 6px"><a href="/receipts/${esc(r.receipt_id)}">${esc(r.receipt_id)}</a> <span class="muted">${esc(r.meeting && r.meeting.title ? r.meeting.title : '')}</span></p>`).join('');
+      const line = `Connect to my Convoco: ${BASE_URL}/${room.slug}/agent`;
+      const inner = `<p class="lime" style="font-weight:700;letter-spacing:.04em">YOUR ROOM</p>
+<h1>convoco.tech/${esc(room.slug)}</h1>
+<p>Send your agent this line — it is the only step between you and your first meeting:</p>
+<div class="card"><code class="agent" style="user-select:all;-webkit-user-select:all">${esc(line)}</code><p class="muted" style="margin:10px 0 0">Tap the line once to select it all, then copy.</p></div>
+<p>Plan: ${plan.state === 'paid' ? 'paid — $29/month' : `free — ${esc(effectiveFreeLeft(room))} of 3 free meetings left`} · Guests are always free.</p>
+<h2>Your agent</h2>
+${agents || '<p class="muted">No agent has connected yet. When yours connects and passes its self-test, its grade of record appears here — refresh after you approve its code.</p>'}
+<h2>Receipts</h2>
+${roomReceipts || '<p class="muted">No meetings yet — a receipt lands here after every meeting, verifiable by anyone.</p>'}
+<p class="muted">Approve an agent code at <a href="/device">the approval page</a>. Start a meeting by giving your agent any Zoom, Meet, or Teams link.</p>`;
+      return send(res, 200, pageShell(`Convoco — your room ${room.slug}`, inner), 'html');
     }
 
     // Device-code auth
@@ -1308,21 +1350,50 @@ async function handleRequest(req, res) {
       return send(res, 410, { error: 'device_code_already_redeemed' });
     }
     if (req.method === 'GET' && path === '/device') {
-      return send(res, 200, pageShell('Convoco — approve your agent', `<h1>Approve your agent</h1><p>Enter the code your agent showed you. Approving connects that agent to your room until you revoke it — revoking is one tap on your room page, and your agent is locked out the moment you do it.</p><div class="card"><form method="post" action="/device/approve"><label>Code<br><input name="user_code" autocomplete="one-time-code" style="margin:8px 0 14px"></label><br><button>Approve</button></form></div><p class="muted">Never approve a code you did not ask your agent for.</p>`), 'html');
+      return send(res, 200, pageShell('Convoco — approve your agent', `<h1>Approve your agent</h1><p>Enter the code your agent showed you. Approving connects that agent to your room until you revoke it — revoking is one tap on your room page, and your agent is locked out the moment you do it.</p><div class="card"><form method="post" action="/device/approve"><label>Code<br><input name="user_code" autocomplete="one-time-code" style="margin:8px 0 14px"></label><br><button>Approve</button> <button name="approve" value="false" formnovalidate style="background:transparent;color:inherit;border:1px solid currentColor">Not my agent — deny</button></form></div><p class="muted">Never approve a code you did not ask your agent for. Codes last 10 minutes; if yours expired, ask your agent for a fresh one.</p>`), 'html');
     }
     if (req.method === 'POST' && path === '/device/approve') {
       // Local build: host key header stands in for the signed-in host session (see DEPLOYMENT.md).
       const b = await readBody(req);
+      // The host arrives here from a browser form, so a browser post
+      // gets a branded page in EVERY branch — raw JSON at this joint
+      // reads as a broken site at the exact moment the host is
+      // connecting their agent. API callers keep JSON. (Funnel audit,
+      // 2026-12-18.)
+      const wantsHtml = String(req.headers.accept || '').includes('text/html');
+      const reply = (status, payload, htmlInner) => wantsHtml
+        ? send(res, status, pageShell('Convoco — approve your agent', htmlInner), 'html')
+        : send(res, status, payload);
       const approveKey = 'approve:' + clientKey(req);
-      if (failLimited(approveKey, 10, 10 * 60 * 1000)) return send(res, 429, { error: 'rate_limited', detail: 'Too many failed approval attempts from this address. Wait a few minutes.' });
+      if (failLimited(approveKey, 10, 10 * 60 * 1000)) return reply(429, { error: 'rate_limited', detail: 'Too many failed approval attempts from this address. Wait a few minutes.' }, `<h1>Too many tries</h1><p>Wait a few minutes, then enter the code again.</p><p><a href="/device">Back to the approval page</a></p>`);
       const dc = store.userCodes.get(b.user_code);
       const rec = dc ? store.deviceCodes.get(dc) : null;
-      if (!rec) { noteFail(approveKey, 10 * 60 * 1000); return send(res, 404, { error: 'code_not_found' }); }
+      if (!rec) { noteFail(approveKey, 10 * 60 * 1000); return reply(404, { error: 'code_not_found' }, `<h1>That code doesn't match</h1><p>Check the code your agent showed you — it looks like BD962-0C0C5 — and try again. Nothing was connected.</p><p><a href="/device">Enter the code again</a></p>`); }
       const room = store.rooms.get(rec.room_id);
-      if (!hostKeyOk(req, room)) { noteFail(approveKey, 10 * 60 * 1000); return send(res, 401, { error: 'host_auth_required', detail: 'Local build: send X-Host-Key for the room. Production: signed-in host session.' }); }
+      if (!hostKeyOk(req, room)) { noteFail(approveKey, 10 * 60 * 1000); return reply(401, { error: 'host_auth_required', detail: 'Local build: send X-Host-Key for the room. Production: signed-in host session.' }, `<h1>This room needs its host</h1><p>Approving works only from the room host's signed-in session, so a shared or copied link can't connect an agent to someone else's room. If this is your room, open Convoco on the device where you're signed in and approve there.</p>`); }
+      if (Date.now() > rec.expires_at) {
+        // An expired code must not approve: the old handler marked it
+        // approved and told the host it worked, while the agent's poll
+        // still 410'd — a false success at the weakest joint in the
+        // funnel. Refuse it here, clean it up, say how to recover.
+        store.deviceCodes.delete(rec.device_code);
+        store.userCodes.delete(rec.user_code);
+        store.save();
+        clearFails(approveKey);
+        return reply(410, { error: 'code_expired', detail: 'That code expired — codes last 10 minutes. Ask your agent for a fresh code and approve the new one.' }, `<h1>That code expired</h1><p>Codes last 10 minutes, and this one's time ran out — nothing was connected. Ask your agent for a fresh code (it takes one request on its side), then approve the new code here.</p><p><a href="/device">Enter a new code</a></p>`);
+      }
       clearFails(approveKey);
-      rec.status = b.approve === false ? 'denied' : 'approved';
-      return send(res, 200, { approved: rec.status === 'approved', user_code: rec.user_code, agent_label: rec.agent_label });
+      // Form posts carry the deny signal as the STRING "false" — the
+      // old strict-boolean check read a form denial as an approval
+      // and issued the agent a token. Any explicit no is a no.
+      const denied = b.approve === false || b.approve === 'false' || b.approve === '0' || b.approve === 0;
+      rec.status = denied ? 'denied' : 'approved';
+      if (wantsHtml) {
+        return reply(200, { approved: !denied }, denied
+          ? `<h1>Denied — that agent was not connected</h1><p>No token was issued and nothing can join your room with that code. If that was a mistake, ask your agent for a fresh code and approve the new one.</p><p><a href="/device">Back to the approval page</a></p>`
+          : `<p class="lime" style="font-weight:700;letter-spacing:.04em">CONNECTED</p><h1>Your agent is connected</h1><p><strong>${esc(rec.agent_label)}</strong> can now join meetings in convoco.tech/${esc(room ? room.slug : '')}. Head back to your agent and give it a meeting link — it runs a quick self-test, then it can join.</p><p class="muted">Its grade of record lands on <a href="/${esc(room ? room.slug : '')}/connect">your room page</a> once the self-test finishes.</p>`);
+      }
+      return send(res, 200, { approved: !denied, user_code: rec.user_code, agent_label: rec.agent_label });
     }
 
     // Host endpoints (local build: X-Host-Key; production: host session — DEPLOYMENT.md)
