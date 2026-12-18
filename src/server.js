@@ -3090,5 +3090,5 @@ ${r.coverage ? `<p class="muted"><strong>Coverage.</strong> ${esc(r.coverage.cov
     if (req.method !== 'GET' && req.method !== 'HEAD') { try { store.save(); } catch (_) { /* persistence must never break a response */ } }
   }
 }
-module.exports = { server, store };
+
 module.exports = { handleRequest, configure, store };
