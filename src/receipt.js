@@ -209,7 +209,13 @@ const PROVENANCE_CLASS = 'EXECUTED BY CONVOCO'; // basis: see header comment
 const TOOL_SCOPE = 'public';
 const DEFAULT_TOOL_VERSION = '1.0'; // the agent-surface version; server passes its MANIFEST_VERSION
 
-/** Log action -> the Convoco tool that performed it. */
+/** Log action -> the Convoco tool that performed it. Presence actions
+ * (team_joined, team_left, cohost_promoted, cohost_demoted) are not tool
+ * calls: they map to their own service event names, because Convoco
+ * itself executed the roster change and logged it — the AER-1 receipt
+ * for one commits to the event, with the same EXECUTED BY CONVOCO
+ * provenance, and never attributes a tool call to an agent that did not
+ * make one. */
 const ACTION_TO_TOOL = {
   joined: 'join_meeting',
   spoke: 'speak',
@@ -219,6 +225,10 @@ const ACTION_TO_TOOL = {
   ran_check: 'run_check',
   admitted_guest: 'admit_guest',
   ended: 'end_meeting',
+  team_joined: 'team_joined',
+  team_left: 'team_left',
+  cohost_promoted: 'cohost_promoted',
+  cohost_demoted: 'cohost_demoted',
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
@@ -276,17 +286,25 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       platform: meeting.platform,
       started_at: meeting.started_at,
       ended_at: meeting.ended_at,
+      origin: meeting.origin || 'host_preset',
     },
     host: room.host_display_name,
     agent_label: meeting.agent_label,
+    team: (meeting.team || []).map((t) => ({ agent_label: t.agent_label, joined_at: t.joined_at, left_at: t.left_at || null })),
+    cohost_history: (meeting.cohost_history || [{ agent_label: meeting.agent_label, from: meeting.started_at, to: meeting.ended_at }]).map((h) => ({ agent_label: h.agent_label, from: h.from, to: h.to || meeting.ended_at })),
     entries,
     aer1_receipts: aer1Receipts,
+    coverage: {
+      covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That — and only that — is what the AER-1 verification below checks.',
+      does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one.',
+    },
     aer1: {
       standard: 'AER-1 (draft-zambo-aer1)',
       receipt_schema_version: AER1_SCHEMA_VERSION,
       provenance_class: PROVENANCE_CLASS,
-      granularity: 'one AER-1 receipt per logged tool call, in aer1_receipts, in the same order as entries',
-      envelope_note: 'The meeting metadata and the entries projection on this container are Convoco envelope fields, outside the AER-1 artifacts. Each AER-1 receipt commits only to its own {tool, inputs, output} payload.',
+      corpus_url: 'https://zambo.dev/aer1/corpus.json',
+      granularity: 'one AER-1 receipt per logged entry (tool call or roster event), in aer1_receipts, in the same order as entries',
+      envelope_note: 'The meeting metadata, the coverage statement, and the entries projection on this container are Convoco envelope fields, outside the AER-1 artifacts. Each AER-1 receipt commits only to its own {tool, inputs, output} payload.',
     },
     verify_url: `${baseUrl}/receipts/${receiptId}`,
     how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash — or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
@@ -373,6 +391,21 @@ function verifyAer1Receipt(receipt) {
     const want = 'sha256:' + sha256HexBytes(raw);
     if (oh !== want) failures.push('output_hash does not match sha256(canonical_bytes)');
   }
+  // Bind the receipt's own tool member to the tool its canonical
+  // payload commits to. The member sits outside the hashed bytes, so
+  // without this check a receipt could be relabelled as a different
+  // tool and still verify (break-it swarm case T8, 2026-12-18). This
+  // mirror is deliberately stricter than the reference kit here;
+  // genuine receipts always satisfy it, because the minter writes
+  // both from the same tool name.
+  if (raw !== null && tool && typeof tool === 'object' && typeof tool.name === 'string') {
+    try {
+      const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+      if (payload && typeof payload.tool === 'string' && payload.tool !== tool.name) {
+        failures.push('tool member does not match the canonical payload tool');
+      }
+    } catch (_) { failures.push('canonical payload is not valid JSON'); }
+  }
   if ('verification_status' in r && typeof r.verification_status !== 'string') {
     failures.push('verification_status is not a string');
   }
@@ -384,9 +417,17 @@ function verifyAer1Receipt(receipt) {
  * the kit-parity checks, and the receipts must line up 1:1 with the
  * entries projection (same count, same order).
  */
-function verifyReceipt(container) {
+function verifyReceipt(container, expectedReceiptId) {
   if (!container || !Array.isArray(container.aer1_receipts)) {
     return { ok: false, reason: 'no aer1_receipts array', failures: [{ id: null, failures: ['container carries no AER-1 receipts'] }] };
+  }
+  // The container's receipt_id is bound to the id it was fetched by
+  // whenever the caller knows it (the public/API routes do): the id
+  // itself is committed by nothing, so a copied container carrying a
+  // forged id verified as genuine at its real URL (break-it swarm
+  // case T5, 2026-12-18).
+  if (expectedReceiptId && container.receipt_id !== expectedReceiptId) {
+    return { ok: false, reason: 'receipt_id mismatch', standard: 'AER-1 (draft-zambo-aer1)', receipts_checked: 0, entries_aligned: false, failures: [{ id: container.receipt_id || null, failures: ['receipt_id does not match the id this receipt was fetched by'] }] };
   }
   const per = container.aer1_receipts.map((r) => ({ id: r && r.id, failures: verifyAer1Receipt(r) }));
   // Bind the human-readable entries projection to the AER-1 artifacts:

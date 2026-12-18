@@ -21,6 +21,12 @@
  *   endMeeting(meeting)        -> { ended_at }
  *   pollTranscript(meeting, cursor) -> { lines, next_cursor }
  *   pollEvents(meeting, cursor)     -> { events, next_cursor }
+ *   handoverCohost(meeting, displayName) -> { status }   (OPTIONAL — team
+ *                                          rooms: the co-host seat changed
+ *                                          hands mid-meeting. A vendor
+ *                                          adapter implements its own
+ *                                          handover; Convoco's roster is
+ *                                          the record either way.)
  * The vendor implementation must also APPEND vendor-side occurrences
  * (speech heard, guests waiting, chat from humans) into
  * meeting.transcript / meeting.events in the shapes below — in
@@ -68,9 +74,17 @@ class LocalSimulatedAdapter {
     return { status: 'joined', display_name: displayName };
   }
 
+  /** Co-host handover (team rooms): the call-side agent presence is now
+   *  the incoming co-host. The sim renames the agent participant. */
+  handoverCohost(meeting, displayName) {
+    const p = (meeting.participants || []).find((x) => x.role === 'agent');
+    if (p) p.name = displayName;
+    return { status: 'handed_over' };
+  }
+
   async speak(meeting, text) {
     const spoken_at = new Date().toISOString();
-    meeting.transcript.push({ ts: spoken_at, speaker: meeting.agent_label, speaker_role: 'agent', text });
+    meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
     // Rough speaking duration: ~2.5 words per second.
     const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
     return { spoken_at, duration_seconds: duration };

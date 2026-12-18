@@ -251,6 +251,22 @@ function coreMiss(request, pathname, statusCode, bodyOut) {
 let fallbackChain = Promise.resolve();
 
 export default {
+  /* Vault-billing renewal clock (PAYPAL_BILLING_MODE=vault): the cron
+   * trigger in wrangler.toml fires hourly and posts to the core's own
+   * internal renewals door with the shared secret — the same door the
+   * Node build's timer calls. The sweep is idempotent per room+period,
+   * so an extra or duplicated tick charges nothing twice. Without
+   * RENEWALS_SECRET (or in subscriptions mode) the door fails closed
+   * and this is a no-op. */
+  scheduled(event, env, ctx) {
+    env = env || {};
+    if (!env.RENEWALS_SECRET) return;
+    const base = String(env.BASE_URL || 'https://convoco.tech').replace(/\/$/, '');
+    ctx.waitUntil(fetch(`${base}/api/v1/internal/renewals/run`, {
+      method: 'POST',
+      headers: { 'x-convoco-renewals-secret': env.RENEWALS_SECRET },
+    }).catch(() => {}));
+  },
   fetch(request, env, ctx) {
     env = env || {};
     const run = (async () => {

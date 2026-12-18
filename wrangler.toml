@@ -59,17 +59,28 @@ bindings = [
 tag = "v1-convoco-state"
 new_sqlite_classes = ["ConvocoState"]
 
+# Vault-billing renewal clock: hourly cron -> the Worker's scheduled
+# handler -> POST /api/v1/internal/renewals/run (secret-gated). Inert
+# until PAYPAL_BILLING_MODE=vault and RENEWALS_SECRET are set.
+[triggers]
+crons = ["23 * * * *"]
+
 [vars]
 BASE_URL = "https://convoco.tech"
 ALLOW_SIMULATE = "0"
 ALLOW_TEST_PAYMENTS = "0"
 PAYPAL_PLAN_ID = "P-5U4875009P1733714NMSHSZY"
+# Billing architecture: "subscriptions" is the live flow. Cutover to
+# the vault-then-subscribe rebuild = set this to "vault" (plus the
+# RENEWALS_SECRET secret below) — see hidden_files/vault-rebuild.md.
+PAYPAL_BILLING_MODE = "subscriptions"
+# RENEWALS_SECRET is a secret, not a var: wrangler secret put RENEWALS_SECRET
 # x402 facilitator default (2026-12-18, x402-facilitator.md): PayAI,
 # keyless public lane for Base mainnet x402 v1 exact. A public URL, so
 # it ships as a plain var; override per-environment if the facilitator
 # ever changes (hot-swap alternate: https://facilitator.mogami.tech).
 X402_FACILITATOR_URL = "https://facilitator.payai.network"
-# X402_PAY_TO, PAYPAL_WEBHOOK_ID are read from the
+# X402_PAY_TO, X402_FACILITATOR_URL, PAYPAL_WEBHOOK_ID are read from the
 # Worker's env bindings (vars or secrets) — set as secrets alongside
 # PAYPAL_CLIENT_ID / PAYPAL_SECRET so nothing sensitive sits in the repo.
 # Anti-cheat (2026-12-18): live PayPal webhooks are verified against
