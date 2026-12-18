@@ -1,0 +1,41 @@
+# Convoco core — Cloudflare Worker (pack §8 shape: one small dynamic
+# service in front of the static GitHub Pages site).
+# Deploy: wrangler kv namespace create CONVOCO_KV  -> paste the id below
+#         wrangler secret put X402_PAY_TO / X402_FACILITATOR_URL /
+#           PAYPAL_WEBHOOK_ID / PAYPAL_CLIENT_ID / PAYPAL_SECRET
+#         wrangler deploy
+# Requires: convoco.tech zone ON CLOUDFLARE (nameserver move from
+# Porkbun — an account step; see worker/README.md "Deploy blockers").
+
+name = "convoco-core"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Dynamic surface only. Everything else (/, /connect, /price, /upgrade,
+# the marketing pages) stays on GitHub Pages. /upgrade is deliberately
+# NOT routed: the bundle's PayPal sheet owns that URL; the service's
+# /upgrade render is the local/test twin.
+routes = [
+  { pattern = "convoco.tech/agent", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/agent/*", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/*/agent", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/api/*", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/mcp", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/receipts/*", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/.well-known/*", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/agent-pay.json", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/device", zone_name = "convoco.tech" },
+  { pattern = "convoco.tech/device/*", zone_name = "convoco.tech" },
+]
+
+[[kv_namespaces]]
+binding = "CONVOCO_KV"
+id = "<created at deploy: wrangler kv namespace create CONVOCO_KV>"
+
+[vars]
+BASE_URL = "https://convoco.tech"
+ALLOW_SIMULATE = "0"
+ALLOW_TEST_PAYMENTS = "0"
+# X402_PAY_TO, X402_FACILITATOR_URL, PAYPAL_WEBHOOK_ID are read from the
+# Worker's env bindings (vars or secrets) — set as secrets alongside
+# PAYPAL_CLIENT_ID / PAYPAL_SECRET so nothing sensitive sits in the repo.

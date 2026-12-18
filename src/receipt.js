@@ -1,0 +1,447 @@
+'use strict';
+/**
+ * Receipt generation — launch pack §2.4 "The receipt, specified", in the
+ * AER-1 format (IETF Internet-Draft draft-zambo-aer1, revision -26).
+ *
+ * Convoco generates the receipt from its OWN server-side tool-call log.
+ * The agent never authors entries; close_and_issue_receipt only triggers
+ * issuance.
+ *
+ * AER-1, for real: every logged tool call is committed by its OWN AER-1
+ * receipt carrying the eight required members — id (lowercase UUIDv4),
+ * receipt_schema_version, created_at (RFC 3339), tool {name, version,
+ * scope}, provenance_class, canonical_bytes (base64 of the canonical
+ * {tool, inputs, output} payload), output_hash ("sha256:" + sha256 of
+ * the decoded canonical bytes), verification_status. Canonicalization is
+ * AER-1's own (canonicalJson ported byte-for-byte from the reference
+ * kit: Unicode code-point key sort, \uXXXX escaping at/above U+0080,
+ * no whitespace). The AER-1 reference verifier (verifyReceipt in the
+ * kit, ~/workspace/aer1) returns an empty failure list for every receipt
+ * this module mints — proven in test/verify-receipt.js, which judges
+ * the artifact with the kit itself, not with this module.
+ *
+ * Provenance: "EXECUTED BY CONVOCO". The draft's provenance grammar
+ * names the party that executed the recorded tool call. Convoco's
+ * service is that party: the agent instructs, but every logged call is
+ * performed by the service itself through its meeting plumbing
+ * (joining, speaking, sharing, fetching check sources, ending) and is
+ * written to the service's own log at execution time. It is never
+ * "LOGGED BY AGENT" (the agent logs nothing and authors nothing), and
+ * it is not "OBSERVED VIA GATEWAY" (Convoco is not a passive observer
+ * of someone else's tools — the tools are its own surface and it
+ * executes them).
+ *
+ * The meeting artifact is a CONTAINER (format convoco-receipt/2.0): it
+ * embeds the per-entry AER-1 receipts in log order and carries the
+ * meeting metadata (title, times, host, the human-readable entries
+ * projection) as Convoco envelope fields — clearly outside the AER-1
+ * artifacts, which commit only to {tool, inputs, output} per call.
+ */
+const { sha256Hex } = require('./sha256'); // Worker build: WebCrypto is async-only; see sha256.js
+
+/* ---- platform seam (the Node build swaps these two definitions) ---- */
+function sha256HexBytes(bytes) {
+  return sha256Hex(bytes); // pure-JS FIPS 180-4 over the raw bytes
+}
+function newReceiptId() {
+  return globalThis.crypto.randomUUID(); // lowercase UUIDv4
+}
+
+/* ================= AER-1 canonical JSON =================
+ * Byte-identical port of the reference kit's canonicalJson
+ * (~/workspace/aer1/src/canonical.ts), which mirrors Python's
+ * json.dumps(value, sort_keys=True, separators=(",", ":"),
+ * ensure_ascii=True) for JSON-safe values. */
+
+function hex4(n) {
+  return n.toString(16).padStart(4, '0');
+}
+
+function escapeString(s) {
+  let out = '"';
+  let i = 0;
+  while (i < s.length) {
+    const cp = s.codePointAt(i);
+    const units = cp > 0xffff ? 2 : 1;
+    if (cp === 0x22) out += '\\"';
+    else if (cp === 0x5c) out += '\\\\';
+    else if (cp === 0x08) out += '\\b';
+    else if (cp === 0x0c) out += '\\f';
+    else if (cp === 0x0a) out += '\\n';
+    else if (cp === 0x0d) out += '\\r';
+    else if (cp === 0x09) out += '\\t';
+    else if (cp < 0x20) out += '\\u' + hex4(cp);
+    else if (cp === 0x7f) out += '\\u007f';
+    else if (cp < 0x80) out += s[i];
+    else if (cp <= 0xffff) out += '\\u' + hex4(cp);
+    else {
+      const hi = 0xd800 + ((cp - 0x10000) >> 10);
+      const lo = 0xdc00 + ((cp - 0x10000) & 0x3ff);
+      out += '\\u' + hex4(hi) + '\\u' + hex4(lo);
+    }
+    i += units;
+  }
+  return out + '"';
+}
+
+function codePoints(s) {
+  const out = [];
+  for (let i = 0; i < s.length;) {
+    const cp = s.codePointAt(i);
+    out.push(cp);
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return out;
+}
+
+function compareKeys(a, b) {
+  const pa = codePoints(a);
+  const pb = codePoints(b);
+  const n = Math.min(pa.length, pb.length);
+  for (let k = 0; k < n; k++) {
+    if (pa[k] !== pb[k]) return pa[k] - pb[k];
+  }
+  return pa.length - pb.length;
+}
+
+function canonicalJson(value) {
+  if (value === null) return 'null';
+  if (value === true) return 'true';
+  if (value === false) return 'false';
+  if (typeof value === 'string') return escapeString(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('non-finite numbers are not canonical JSON');
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(canonicalJson).join(',') + ']';
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).sort(compareKeys);
+    const parts = [];
+    for (const k of keys) parts.push(escapeString(k) + ':' + canonicalJson(value[k]));
+    return '{' + parts.join(',') + '}';
+  }
+  throw new Error('value is not JSON-serializable: ' + typeof value);
+}
+
+/** Mirror of the kit's jsonSafe: JSON-safe values pass through,
+ *  anything else falls back to String(). */
+function jsonSafe(value) {
+  if (typeof value === 'bigint') return value.toString();
+  try {
+    canonicalJson(value);
+    return value;
+  } catch (_) {
+    return String(value);
+  }
+}
+
+/** The canonical payload bytes an AER-1 receipt commits to. */
+function canonicalPayloadBytes(toolName, args, output) {
+  const payload = {
+    tool: String(toolName),
+    inputs: jsonSafe(args),
+    output: String(output),
+  };
+  return new TextEncoder().encode(canonicalJson(payload));
+}
+
+/* ================= base64 (standard alphabet, padded) ================= */
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_LOOKUP = (() => {
+  const m = new Map();
+  for (let i = 0; i < B64_ALPHABET.length; i++) m.set(B64_ALPHABET[i], i);
+  return m;
+})();
+
+function base64Encode(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += B64_ALPHABET[b0 >> 2];
+    out += B64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
+    out += i + 1 < bytes.length ? B64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : '=';
+    out += i + 2 < bytes.length ? B64_ALPHABET[b2 & 0x3f] : '=';
+  }
+  return out;
+}
+
+const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** Strict decode, mirroring the kit: shape, round-trip, UTF-8 fatal. */
+function base64DecodeStrict(s) {
+  if (typeof s !== 'string' || !B64_RE.test(s)) return null;
+  const clean = s.replace(/=+$/, '');
+  if (clean.length % 4 === 1) return null;
+  const bytes = [];
+  let acc = 0;
+  let bits = 0;
+  for (const ch of clean) {
+    const v = B64_LOOKUP.get(ch);
+    if (v === undefined) return null;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((acc >> bits) & 0xff);
+    }
+  }
+  const out = new Uint8Array(bytes);
+  // Round-trip check: strict base64 (rejects bad padding/whitespace).
+  const norm = (x) => x.replace(/=+$/, '');
+  if (norm(base64Encode(out)) !== norm(s)) return null;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(out);
+  } catch (_) {
+    return null;
+  }
+  return out;
+}
+
+/* ================= AER-1 minting ================= */
+
+const AER1_SCHEMA_VERSION = '0.3'; // the kit's SCHEMA_VERSION (draft-zambo-aer1)
+const PROVENANCE_CLASS = 'EXECUTED BY CONVOCO'; // basis: see header comment
+const TOOL_SCOPE = 'public';
+const DEFAULT_TOOL_VERSION = '1.0'; // the agent-surface version; server passes its MANIFEST_VERSION
+
+/** Log action -> the Convoco tool that performed it. */
+const ACTION_TO_TOOL = {
+  joined: 'join_meeting',
+  spoke: 'speak',
+  shared: 'share_screen',
+  pulled_up: 'pull_up',
+  posted_chat: 'post_chat',
+  ran_check: 'run_check',
+  admitted_guest: 'admit_guest',
+  ended: 'end_meeting',
+};
+
+const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
+const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'target_url', 'result'];
+
+/** Build one canonical log entry: fixed key order, undefined fields omitted. */
+function canonicalEntry(e) {
+  const out = {};
+  for (const k of ENTRY_KEY_ORDER) {
+    if (e[k] !== undefined && e[k] !== null) out[k] = e[k];
+  }
+  return out;
+}
+
+/**
+ * Mint the AER-1 receipt for ONE logged tool call.
+ * inputs = the entry's instruction fields (detail, instructed_by, and
+ * target_url when the call carried one); output = the entry's result.
+ * created_at = the moment the service logged the call (the entry's ts).
+ */
+function mintEntryReceipt(entry, toolVersion) {
+  const toolName = ACTION_TO_TOOL[entry.action];
+  const inputs = { detail: entry.detail, instructed_by: entry.instructed_by };
+  if (entry.target_url !== undefined && entry.target_url !== null) inputs.target_url = entry.target_url;
+  const raw = canonicalPayloadBytes(toolName, inputs, entry.result == null ? '' : entry.result);
+  return {
+    id: newReceiptId(),
+    receipt_schema_version: AER1_SCHEMA_VERSION,
+    created_at: entry.ts,
+    tool: { name: toolName, version: String(toolVersion || DEFAULT_TOOL_VERSION), scope: TOOL_SCOPE },
+    provenance_class: PROVENANCE_CLASS,
+    canonical_bytes: base64Encode(raw),
+    output_hash: 'sha256:' + sha256HexBytes(raw),
+    verification_status: 'verified',
+  };
+}
+
+/**
+ * Issue the meeting container for an ended meeting from the service's
+ * tool-call log. log: array of {ts, action, detail, instructed_by,
+ * target_url, result}. Only receipt actions are included, in log order;
+ * each becomes one AER-1 receipt in aer1_receipts (same order as the
+ * human-readable entries projection).
+ */
+function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl, issuedAt, toolVersion }) {
+  const entries = log.filter((e) => RECEIPT_ACTIONS.has(e.action)).map(canonicalEntry);
+  const aer1Receipts = entries.map((e) => mintEntryReceipt(e, toolVersion));
+  return {
+    format: 'convoco-receipt/2.0',
+    product: 'Convoco',
+    receipt_id: receiptId,
+    room_id: room.room_id,
+    meeting: {
+      title: meeting.title,
+      platform: meeting.platform,
+      started_at: meeting.started_at,
+      ended_at: meeting.ended_at,
+    },
+    host: room.host_display_name,
+    agent_label: meeting.agent_label,
+    entries,
+    aer1_receipts: aer1Receipts,
+    aer1: {
+      standard: 'AER-1 (draft-zambo-aer1)',
+      receipt_schema_version: AER1_SCHEMA_VERSION,
+      provenance_class: PROVENANCE_CLASS,
+      granularity: 'one AER-1 receipt per logged tool call, in aer1_receipts, in the same order as entries',
+      envelope_note: 'The meeting metadata and the entries projection on this container are Convoco envelope fields, outside the AER-1 artifacts. Each AER-1 receipt commits only to its own {tool, inputs, output} payload.',
+    },
+    verify_url: `${baseUrl}/receipts/${receiptId}`,
+    how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash — or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
+    free_meetings_left_after_this_one: freeMeetingsLeft,
+    issued_at: issuedAt,
+  };
+}
+
+/* ================= AER-1 verification (kit-parity checks) ================= */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const RFC3339_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+const HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const PROV_RE = /^(EXECUTED BY [A-Z0-9][A-Z0-9 ._-]*|OBSERVED VIA GATEWAY|LOGGED BY AGENT)$/;
+
+function daysInMonth(year, month) {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return leap ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+function validCalendarDateTime(s) {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$/.exec(s);
+  if (!m) return false;
+  const year = +m[1], mon = +m[2], day = +m[3], hh = +m[4], mi = +m[5], ss = +m[6];
+  if (year < 1 || year > 9999) return false;
+  if (mon < 1 || mon > 12) return false;
+  if (day < 1 || day > daysInMonth(year, mon)) return false;
+  if (hh > 23 || mi > 59 || ss > 59) return false;
+  const off = m[8];
+  if (off !== 'Z') {
+    const oh = +off.slice(1, 3), om = +off.slice(4, 6);
+    if (!(oh >= 0 && oh <= 23 && om >= 0 && om <= 59)) return false;
+  }
+  return true;
+}
+
+/**
+ * The kit's verifyReceipt checks, mirrored member for member, for ONE
+ * AER-1 receipt. Returns a list of failure reasons; [] = valid. (The
+ * acceptance gate judges artifacts with the kit itself; this mirror
+ * powers the service's own verify endpoints.)
+ */
+function verifyAer1Receipt(receipt) {
+  if (typeof receipt !== 'object' || receipt === null || Array.isArray(receipt)) {
+    return ['receipt is not a JSON object'];
+  }
+  const r = receipt;
+  const failures = [];
+  for (const field of ['id', 'receipt_schema_version', 'tool', 'provenance_class', 'canonical_bytes', 'output_hash']) {
+    if (!(field in r)) failures.push('missing required member: ' + field);
+  }
+  const createdAt = r.created_at !== undefined ? r.created_at : r.timestamp;
+  if (createdAt === undefined) failures.push('missing required member: created_at');
+  if (failures.length > 0) return failures;
+
+  if (typeof r.id !== 'string' || !UUID_RE.test(r.id)) failures.push('id is not a lowercase UUID');
+  if (typeof r.receipt_schema_version !== 'string' || r.receipt_schema_version.length === 0) {
+    failures.push('receipt_schema_version is not a non-empty string');
+  }
+  if (typeof createdAt !== 'string') failures.push('created_at is not a string');
+  else if (!RFC3339_RE.test(createdAt)) failures.push('created_at is not RFC 3339');
+  else if (!validCalendarDateTime(createdAt)) failures.push('created_at is not a valid calendar date/time');
+  const tool = r.tool;
+  if (typeof tool === 'string') {
+    if (tool.length === 0) failures.push('tool is not an object with name/version/scope strings');
+  } else if (
+    typeof tool !== 'object' || tool === null ||
+    !['name', 'version', 'scope'].every((k) => typeof tool[k] === 'string' && tool[k].length > 0)
+  ) {
+    failures.push('tool is not an object with name/version/scope strings');
+  }
+  if (typeof r.provenance_class !== 'string' || !PROV_RE.test(r.provenance_class)) {
+    failures.push('provenance_class is not a known class');
+  }
+  const raw = base64DecodeStrict(r.canonical_bytes);
+  if (raw === null) failures.push('canonical_bytes is not valid base64 UTF-8');
+  const oh = r.output_hash;
+  if (typeof oh !== 'string' || !HASH_RE.test(oh)) {
+    failures.push('output_hash is not sha256: + lowercase hex digest');
+  } else if (raw !== null) {
+    const want = 'sha256:' + sha256HexBytes(raw);
+    if (oh !== want) failures.push('output_hash does not match sha256(canonical_bytes)');
+  }
+  if ('verification_status' in r && typeof r.verification_status !== 'string') {
+    failures.push('verification_status is not a string');
+  }
+  return failures;
+}
+
+/**
+ * Verify a meeting container: every embedded AER-1 receipt must pass
+ * the kit-parity checks, and the receipts must line up 1:1 with the
+ * entries projection (same count, same order).
+ */
+function verifyReceipt(container) {
+  if (!container || !Array.isArray(container.aer1_receipts)) {
+    return { ok: false, reason: 'no aer1_receipts array', failures: [{ id: null, failures: ['container carries no AER-1 receipts'] }] };
+  }
+  const per = container.aer1_receipts.map((r) => ({ id: r && r.id, failures: verifyAer1Receipt(r) }));
+  // Bind the human-readable entries projection to the AER-1 artifacts:
+  // each entry must match the canonical payload its receipt commits to
+  // (tool, detail, instructed_by, target_url, result, and the logged
+  // timestamp). Without this cross-check, an edited copy's entries
+  // could misstate what the agent did while every hash still verified
+  // (Lane B security audit, 2026-12-18).
+  if (Array.isArray(container.entries)) {
+    container.entries.forEach((entry, i) => {
+      const r = container.aer1_receipts[i];
+      if (!r || !per[i]) return;
+      let payload = null;
+      const rawBytes = typeof r.canonical_bytes === 'string' ? base64DecodeStrict(r.canonical_bytes) : null;
+      if (rawBytes !== null) {
+        try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)); } catch (_) { payload = null; }
+      }
+      if (!payload) { per[i].failures.push('entries projection cannot be checked: canonical payload undecodable'); return; }
+      const inputs = payload.inputs || {};
+      const mismatch =
+        payload.tool !== ACTION_TO_TOOL[entry.action] ||
+        inputs.detail !== entry.detail ||
+        inputs.instructed_by !== entry.instructed_by ||
+        (inputs.target_url === undefined ? entry.target_url !== undefined && entry.target_url !== null : inputs.target_url !== entry.target_url) ||
+        payload.output !== (entry.result == null ? '' : entry.result) ||
+        r.created_at !== entry.ts;
+      if (mismatch) per[i].failures.push('entries projection does not match the AER-1 committed payload');
+    });
+  }
+  const failed = per.filter((p) => p.failures.length > 0);
+  let aligned = true;
+  if (Array.isArray(container.entries) && container.entries.length !== container.aer1_receipts.length) aligned = false;
+  const ok = failed.length === 0 && aligned && per.length > 0;
+  return {
+    ok,
+    standard: 'AER-1 (draft-zambo-aer1)',
+    receipts_checked: per.length,
+    entries_aligned: aligned,
+    failures: failed,
+  };
+}
+
+module.exports = {
+  canonicalEntry,
+  canonicalJson,
+  jsonSafe,
+  canonicalPayloadBytes,
+  base64Encode,
+  base64DecodeStrict,
+  mintEntryReceipt,
+  issueReceipt,
+  verifyAer1Receipt,
+  verifyReceipt,
+  RECEIPT_ACTIONS,
+  ACTION_TO_TOOL,
+  AER1_SCHEMA_VERSION,
+  PROVENANCE_CLASS,
+};
