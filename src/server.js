@@ -457,13 +457,29 @@ const NOTIFICATION_TEMPLATE = 'I have run your 3 free Convoco meetings, so I can
  *  scheme exact, network Base, asset USDC, $29.00, one-shot (NOT an
  *  auto-renewing subscription — stated honestly in the contract). */
 function x402Requirements(room) {
+  const payTo = CONFIG.x402PayTo || '[SERVICE: set X402_PAY_TO at deploy time]';
   return {
-    scheme: 'exact', network: 'base', asset: 'USDC', amount: '29.00', amount_usd: '29.00',
-    pay_to: CONFIG.x402PayTo || '[SERVICE: set X402_PAY_TO at deploy time]',
-    max_timeout_seconds: 60,
+    scheme: 'exact', network: 'base',
+    maxAmountRequired: '29000000',
     resource: `${BASE_URL}/api/v1/rooms/${room.room_id}/activate`,
     description: 'Convoco — $29 for one paid month for this room (one-shot x402 payment, not an auto-renewing subscription).',
+    mimeType: 'application/json',
+    payTo,
+    maxTimeoutSeconds: 60,
+    asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    extra: { name: 'USD Coin', version: '2' },
+    amount: '29.00', amount_usd: '29.00',
+    pay_to: payTo,
+    max_timeout_seconds: 60,
   };
+}
+
+/** The canonical x402 facilitator request envelope (x402Version +
+ *  paymentPayload + paymentRequirements) for /verify and /settle.
+ *  Public facilitators (PayAI chosen; see x402-facilitator.md) reject
+ *  any other envelope shape before they ever look at the signature. */
+function x402FacilitatorBody(proof, room) {
+  return JSON.stringify({ x402Version: 1, paymentPayload: proof, paymentRequirements: x402Requirements(room) });
 }
 
 /** The upgrade_required protocol event (§5.3 paywall moment, made
@@ -936,14 +952,15 @@ async function activateRoom(req, room) {
       if (!nonce) { noteFail(actKey, 10 * 60 * 1000); return { status: 400, body: { error: 'invalid_payment_proof', detail: 'A live x402 proof must carry its payment authorization nonce; without it the payment cannot be made single-use, so it cannot settle a room.' } }; }
       if (store.usedPaymentNonces.has(nonce)) { noteFail(actKey, 10 * 60 * 1000); return { status: 409, body: { error: 'payment_already_used', detail: 'This payment authorization already settled a room. x402 authorizations are single-use: pay again for another room or month.' } }; }
       try {
-        const v = await fetch(`${fac.replace(/\/$/, '')}/verify`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payment: proof, requirements: x402Requirements(room) }) });
+        const facBody = x402FacilitatorBody(proof, room);
+        const v = await fetch(`${fac.replace(/\/$/, '')}/verify`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: facBody });
         const vj = await v.json().catch(() => ({}));
         if (!(v.ok && vj.isValid)) { noteFail(actKey, 10 * 60 * 1000); return { status: 402, body: { error: 'settlement_not_verified', detail: 'The facilitator did not verify this payment; the room is not marked paid.' } }; }
         // Verify alone takes no money: an unverified-then-never-settled
         // authorization could be re-presented room after room. The room
         // is marked paid only after the facilitator SETTLES, and the
         // nonce is burned in the same step.
-        const s = await fetch(`${fac.replace(/\/$/, '')}/settle`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payment: proof, requirements: x402Requirements(room) }) });
+        const s = await fetch(`${fac.replace(/\/$/, '')}/settle`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: facBody });
         const sj = await s.json().catch(() => ({}));
         if (!(s.ok && sj.success === true)) { noteFail(actKey, 10 * 60 * 1000); return { status: 402, body: { error: 'settlement_failed', detail: 'The facilitator verified the payment but did not settle it; the room is not marked paid.' } }; }
         store.usedPaymentNonces.set(nonce, { room_id: room.room_id, at: now(), tx: sj.transaction || null });
@@ -1221,7 +1238,7 @@ function openApiDoc() {
       schemas: {
         Error: { type: 'object', properties: { error: { type: 'string' }, detail: { type: 'string' } }, required: ['error'] },
         UpgradeEvent: { type: 'object', description: 'The paywall as a protocol event: what ran out, the price, and both payment routes. The human_handoff notification text must be surfaced to the user verbatim — it carries the one-tap checkout link.', properties: { error: { type: 'string', example: 'upgrade_required' }, event: { type: 'object', properties: { type: { type: 'string' }, what_ran_out: { type: 'string' }, price: { type: 'object' }, payment_routes: { type: 'object' }, agent_pay_contract: { type: 'string' } } } } },
-        X402Challenge: { type: 'object', properties: { x402Version: { type: 'integer' }, accepts: { type: 'array', items: { type: 'object', properties: { scheme: { type: 'string', example: 'exact' }, network: { type: 'string', example: 'base' }, asset: { type: 'string', example: 'USDC' }, amount: { type: 'string', example: '29.00' }, pay_to: { type: 'string' } } } } } },
+        X402Challenge: { type: 'object', properties: { x402Version: { type: 'integer' }, accepts: { type: 'array', items: { type: 'object', properties: { scheme: { type: 'string', example: 'exact' }, network: { type: 'string', example: 'base' }, maxAmountRequired: { type: 'string', example: '29000000' }, resource: { type: 'string' }, description: { type: 'string' }, mimeType: { type: 'string', example: 'application/json' }, payTo: { type: 'string' }, maxTimeoutSeconds: { type: 'integer', example: 60 }, asset: { type: 'string', example: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' }, extra: { type: 'object', properties: { name: { type: 'string', example: 'USD Coin' }, version: { type: 'string', example: '2' } } } } } } } },
       },
     },
   };
