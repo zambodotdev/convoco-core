@@ -388,6 +388,12 @@ class RecallPlumbingAdapter {
       recording_config: {
         transcript: { provider: { recallai_streaming: {} } },
         realtime_endpoints: endpoints,
+        /* Recall EXCLUDES the bot's own audio from the call recording
+         * unless this is set (their "Include meeting agents in
+         * recordings" doc) — without it the host's record of their own
+         * meeting is missing the agent's voice, and no recording can
+         * ever prove what the agent said. On for every bot. */
+        include_bot_in_recording: { audio: true },
       },
     };
     if (this.botVariant) body.variant = { [platform]: this.botVariant };
@@ -476,8 +482,18 @@ class RecallPlumbingAdapter {
 
   async _outputMedia(meeting, url) {
     const botId = this._botId(meeting);
+    /* The Output Media ENDPOINT takes the media sources at the body's
+     * TOP level ({ screenshare: {...} }) — `output_media` is only the
+     * Create Bot config field's name. The adapter originally wrapped
+     * the body in `output_media`, replaying the Create Bot shape
+     * against the endpoint; Recall answered 2xx and did nothing (its
+     * serializers ignore unrecognized fields), so the 2026-12-18
+     * real-join proof's share silently never happened while the tool
+     * reported shown:true. Shape per Recall's current endpoint cURL
+     * (share-a-webpage guide + meeting-agents tools guide); the
+     * rehearsal mock now rejects the wrapped shape outright. */
     await this._req('POST', `/api/v1/bot/${botId}/output_media/`, {
-      output_media: { screenshare: { kind: 'webpage', config: { url } } },
+      screenshare: { kind: 'webpage', config: { url } },
     });
   }
 
