@@ -367,12 +367,17 @@ class RecallPlumbingAdapter {
     if (!LIVE_CALL_PLATFORMS.includes(platform)) throw new Error(`The live-call plumbing route does not reach ${platformLabel(platform)} calls yet; this meeting runs in the Convoco room instead. No bot was sent to the call.`);
     const endpoints = [];
     if (this.baseUrl && this.ingestSecret) {
+      // Recall's Create Bot schema takes url + events at the endpoint's
+      // TOP level — the nested `config` shape belongs to the Output
+      // Media API, not to realtime_endpoints. The real API rejected the
+      // nested body live (HTTP 400: url/events "This field is
+      // required") on the gate's armed join probe, 2026-12-18; the
+      // vendor mock had encoded the same wrong shape, so the rehearsal
+      // passed against itself. The API's own answer governs.
       endpoints.push({
         type: 'webhook',
-        config: {
-          url: `${this.baseUrl}/api/v1/plumbing/recall/events?m=${encodeURIComponent(meeting.meeting_id)}&k=${encodeURIComponent(this.ingestSecret)}`,
-          events: RECALL_REALTIME_EVENTS,
-        },
+        url: `${this.baseUrl}/api/v1/plumbing/recall/events?m=${encodeURIComponent(meeting.meeting_id)}&k=${encodeURIComponent(this.ingestSecret)}`,
+        events: RECALL_REALTIME_EVENTS,
       });
     }
     const body = {
