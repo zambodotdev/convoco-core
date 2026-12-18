@@ -97,6 +97,12 @@ PAYPAL_BILLING_MODE = "subscriptions"
 # it ships as a plain var; override per-environment if the facilitator
 # ever changes (hot-swap alternate: https://facilitator.mogami.tech).
 X402_FACILITATOR_URL = "https://facilitator.payai.network"
+# X402_PAY_TO is a PUBLIC receiving address (it is published verbatim in
+# /agent-pay.json by design), so it ships as a plain var here: the
+# 2026-12-18 activation set it dashboard-only and the next git deploy
+# reset plain vars to this toml's set and wiped it (final sweep,
+# 2026-12-18). Same treatment as PAYPAL_PLAN_ID below.
+X402_PAY_TO = "0xb753be5Eac5B29c711051DfF91279834e9C9b9AC"
 # X402_PAY_TO, X402_FACILITATOR_URL, PAYPAL_WEBHOOK_ID are read from the
 # Worker's env bindings (vars or secrets) — set as secrets alongside
 # PAYPAL_CLIENT_ID / PAYPAL_SECRET so nothing sensitive sits in the repo.
