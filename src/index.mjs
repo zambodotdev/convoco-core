@@ -253,11 +253,16 @@ const STATIC_SECURITY_HEADERS = {
   'referrer-policy': 'no-referrer',
   'x-frame-options': 'DENY',
   'strict-transport-security': 'max-age=31536000',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
   'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.paypal.com https://www.sandbox.paypal.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.paypal.com https://api-m.paypal.com; frame-src https://www.paypal.com https://www.sandbox.paypal.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
 function stampStaticHeaders(res) {
   if (!res) return res;
   const headers = new Headers(res.headers);
+  /* FO-N17 (elite swarm, 2026-12-18): the static origin's wildcard
+   * Access-Control-Allow-Origin does not ride onto the apex — the
+   * pass-through deletes it rather than forwarding it. */
+  headers.delete('access-control-allow-origin');
   for (const [k, v] of Object.entries(STATIC_SECURITY_HEADERS)) headers.set(k, v);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
@@ -286,6 +291,12 @@ function staticFirst(request, pathname) {
 function coreMiss(request, pathname, statusCode, bodyOut) {
   if (request.method !== 'GET' && request.method !== 'HEAD') return false;
   if (statusCode !== 404) return false;
+  /* Dotted receipt names are static-file territory (the estate's
+   * sample receipt JSON): the core's 404 for one always falls back
+   * to the origin's file, whatever shape content negotiation gave
+   * the 404 (O2: a browser-shaped arrival gets the HTML page, whose
+   * body carries no JSON error to read). */
+  if (/^\/receipts\/[^/]+\.[^/]+$/.test(pathname)) return true;
   let err = null;
   try { err = JSON.parse(bodyOut).error; } catch (_) { return false; }
   if (err === 'not_found') return !pathname.startsWith('/api/') && pathname !== '/mcp';
@@ -317,6 +328,38 @@ export default {
     }).catch(() => {}));
   },
   fetch(request, env, ctx) {
+    env = env || {};
+    const u0 = new URL(request.url);
+    /* O3 (discovery swarm, 2026-12-18): two canonical redirects at
+     * the edge. /claim/ collapses to /claim (the trailing-slash twin
+     * served a duplicate of the claim page). Plain http upgrades to
+     * https — but only in the production posture (BASE_URL is the
+     * https apex and the host matches it), so the local pass-through
+     * harness, which serves http://localhost, is never redirected. */
+    if (u0.pathname === '/claim/') {
+      u0.pathname = '/claim';
+      return Promise.resolve(Response.redirect(u0.toString(), 301));
+    }
+    if (u0.protocol === 'http:' && typeof env.BASE_URL === 'string' && env.BASE_URL.startsWith('https://')) {
+      let baseHost = '';
+      try { baseHost = new URL(env.BASE_URL).host; } catch (_) { baseHost = ''; }
+      if (baseHost && u0.host === baseHost) {
+        u0.protocol = 'https:';
+        return Promise.resolve(Response.redirect(u0.toString(), 301));
+      }
+    }
+    /* O1 (discovery swarm, 2026-12-18): HEAD is answered by running
+     * the whole pipeline as GET and returning its status and headers
+     * with no body — link checkers and uptime probes get the truth
+     * (a live page is 200, a missing one is 404) instead of the
+     * router's blanket 405. */
+    if (request.method === 'HEAD') {
+      const getReq = new Request(request.url, { method: 'GET', headers: request.headers });
+      return this.fetchPipeline(getReq, env, ctx).then((resp) => new Response(null, { status: resp.status, statusText: resp.statusText, headers: resp.headers }));
+    }
+    return this.fetchPipeline(request, env, ctx);
+  },
+  fetchPipeline(request, env, ctx) {
     env = env || {};
     const run = (async () => {
       const pathname = new URL(request.url).pathname;

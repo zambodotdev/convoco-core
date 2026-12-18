@@ -303,6 +303,19 @@ function mintEntryReceipt(entry, toolVersion) {
 function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl, issuedAt, toolVersion, wrap }) {
   const entries = log.filter((e) => RECEIPT_ACTIONS.has(e.action)).map(canonicalEntry);
   const aer1Receipts = entries.map((e) => mintEntryReceipt(e, toolVersion));
+  // The coverage statement (FO-N8, elite swarm, 2026-12-18): the words
+  // a stranger reads to decide what this receipt proves were the one
+  // part of the container committed by nothing — an edited copy could
+  // widen what the receipt claims while every hash still verified.
+  // The statement now carries its own hash (sha256 over the canonical
+  // JSON of {covers, does_not_cover}), and verifyReceipt recomputes
+  // it whenever the field is present. Containers sealed before this
+  // field existed carry no coverage_hash and are not checked for it.
+  const coverage = {
+    covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That, and only that, is what the AER-1 verification below checks.',
+    does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one. Named exclusions, so there is no guessing: this receipt does not cover audio intelligibility (whether spoken words were clear or audible), speaker identity (whether a voice was the person it sounded like), or screen-content intent (what anything shown on a screen was meant to convey).',
+  };
+  coverage.coverage_hash = 'sha256:' + sha256HexBytes(new TextEncoder().encode(canonicalJson({ covers: coverage.covers, does_not_cover: coverage.does_not_cover })));
   return {
     format: 'convoco-receipt/2.0',
     product: 'Convoco',
@@ -336,10 +349,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
         revision_history: wrap.history,
       },
     } : {}),
-    coverage: {
-      covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That, and only that, is what the AER-1 verification below checks.',
-      does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one. Named exclusions, so there is no guessing: this receipt does not cover audio intelligibility (whether spoken words were clear or audible), speaker identity (whether a voice was the person it sounded like), or screen-content intent (what anything shown on a screen was meant to convey).',
-    },
+    coverage,
     aer1: {
       standard: 'AER-1 (draft-zambo-aer1)',
       receipt_schema_version: AER1_SCHEMA_VERSION,
@@ -353,7 +363,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       url: `${baseUrl}/receipts/${receiptId}/guest`,
       is: 'A guest-shaped rendering of this same sealed container, computed from the public fields of this container at read time, never a second artifact. It carries nothing this container does not already publish: the meeting title, platform and times, the host first name and agent label, the entries without their instruction internals (no instructed_by, instruction channel or line, or grade stamps), and the wrap under its own label, unchanged. Its verification state is this container\'s, recomputed the same way, so a copy that fails here fails there identically.',
     },
-    how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash, or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
+    how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash, or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct. The coverage statement carries its own coverage_hash (sha256 over the canonical JSON of {covers, does_not_cover}); the verifier recomputes it whenever the field is present, so edited coverage words fail verification — containers sealed before the field existed carry no coverage_hash and are not checked for it.',
     free_meetings_left_after_this_one: freeMeetingsLeft,
     issued_at: issuedAt,
   };
@@ -382,7 +392,10 @@ function guestProjection(r) {
   const g = {
     receipt_id: r.receipt_id,
     meeting: pick(r.meeting, ['title', 'platform', 'started_at', 'ended_at']),
-    host: r.host,
+    // FO-N10 (elite swarm, 2026-12-18): the projection publishes the
+    // host's FIRST name only — the same projection the guest page
+    // renders. The full name stays on the host's own verify page.
+    host: hostFirstName(r),
     agent_label: r.agent_label,
     entries: (Array.isArray(r.entries) ? r.entries : []).map((e) => pick(e, GUEST_ENTRY_KEYS)),
   };
@@ -573,6 +586,17 @@ function verifyReceipt(container, expectedReceiptId) {
   }
   const failed = per.filter((p) => p.failures.length > 0);
   if (wrapFailures.length) failed.push({ id: container.receipt_id || null, failures: wrapFailures });
+  // The coverage statement (FO-N8): when the container carries a
+  // coverage_hash, the coverage words must recompute to it — edited
+  // coverage on a copied container fails verification exactly like an
+  // edited entry does. Legacy containers without the field are not
+  // checked for it (named in how_to_verify).
+  if (container.coverage && container.coverage.coverage_hash) {
+    const recomputed = 'sha256:' + sha256HexBytes(new TextEncoder().encode(canonicalJson({ covers: container.coverage.covers, does_not_cover: container.coverage.does_not_cover })));
+    if (recomputed !== container.coverage.coverage_hash) {
+      failed.push({ id: container.receipt_id || null, failures: ['coverage statement does not recompute to its coverage_hash (the coverage words were altered after sealing)'] });
+    }
+  }
   let aligned = true;
   if (Array.isArray(container.entries) && container.entries.length !== container.aer1_receipts.length) aligned = false;
   const ok = failed.length === 0 && aligned && per.length > 0;
