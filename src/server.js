@@ -462,7 +462,7 @@ function buildManifest(room) {
       ],
     },
     team: {
-      model: 'The host can connect their WHOLE agent team to this room. Exactly one agent is the co-host at a time: it starts meetings and holds every action power. Every other connected agent joins a live meeting as TEAM, it receives the live transcript and events, its presence is on the receipt, and it cannot act or speak while team. Team attendance is a paid-room capability: on the free plan the co-host runs the meeting alone, at full power, and a team join returns upgrade_required with the checkout link.',
+      model: 'The host can connect their WHOLE agent team to this room. Exactly one agent is the co-host at a time: it starts meetings and holds every action power. Every other connected agent joins a live meeting as TEAM, it receives the live transcript and events, its presence is on the receipt, and it cannot act or speak while team. Team attendance is a paid-room capability: on the free plan the co-host runs the full meeting alone, and a team join returns upgrade_required with the checkout link.',
       designated_cohost: room.cohost_label || null,
       designation: 'The first agent to connect is the co-host by default. The host can name a different co-host any time (room page, or POST /api/v1/rooms/{room_id}/cohost with the host key); during a live meeting that switches the seat immediately.',
       switch: 'Mid-meeting, the co-host hands over with switch_cohost, only on a host instruction in the transcript/chat within 60 seconds that asks for the switch and names the next co-host. The switch is a receipt event; the outgoing co-host drops to team.',
@@ -859,7 +859,7 @@ const PAID_COVERS = 'one host, one room: unlimited meetings with no minute cap, 
  *  the free-meetings one (a host with meetings left must not be told
  *  they ran out). */
 const UPGRADE_NOTIFICATIONS = {
-  agent_team: 'Your Convoco room is on the free plan, so I run your meetings solo, at full power. Bringing your whole agent team into the meeting is part of the paid room, $29/month: {checkout_url}, one tap and the whole team is in.',
+  agent_team: 'Your Convoco room is on the free plan, so I run your meetings solo, the full meeting itself. Bringing your whole agent team into the meeting is part of the paid room, $29/month: {checkout_url}, one tap and the whole team is in.',
   receipt_history: 'Your Convoco room is on the free plan, so your history here is your most recent receipts, and every one of them keeps verifying at its public link. The full history, the wrap archive, and the one-file export are part of the paid room, $29/month: {checkout_url}, one tap and all of it opens.',
 };
 
@@ -938,7 +938,7 @@ async function toolJoinMeeting(ctx) {
     if (seat && !seat.left_at) return { status: 'joined', role: 'team', meeting_id: live.meeting_id, cohost: cohostOf(live), rejoined: true };
     // Team attendance is a paid-room capability (upgrade-value pass,
     // 2026-12-18): on the free plan the co-host runs the meeting
-    // alone, at full power. A NEW team seat in a free room refuses
+    // alone, the full meeting. A NEW team seat in a free room refuses
     // with the upgrade event, the same protocol shape as the paywall,
     // so the agent hands its host the checkout instead of a dead
     // end. An existing seat rejoining was already answered above: a
@@ -2212,7 +2212,7 @@ function agentPayContract() {
 function pricingDoc() {
   return {
     product: 'Convoco', price: { amount_usd: 29, currency: 'USD', interval: 'month', per: 'host' },
-    free: { meetings: 3, cap_minutes_each: 60, card_required: false, expires: false, scope: 'per host, counted across all of the host\'s rooms', agent_team: 'the co-host alone runs the meeting, at full power', receipt_history: 'the recent receipts on the room page and in the room history; every receipt keeps its public verify link and its guest copy' },
+    free: { meetings: 3, cap_minutes_each: 60, card_required: false, expires: false, scope: 'per host, counted across all of the host\'s rooms', agent_team: 'the co-host alone runs the full meeting', receipt_history: 'the recent receipts on the room page and in the room history; every receipt keeps its public verify link and its guest copy' },
     paid: { meetings: 'unlimited', cap_minutes_each: null, agent_team: 'the whole team in the meeting, up to 10 agents, one co-host at a time', receipt_history: 'the full history, every receipt, with the wrap archive', receipt_export: 'the whole history as one file, host key or agent token' },
     guests: 'always free',
     covers: PAID_COVERS,
@@ -2255,7 +2255,7 @@ function connectDocument() {
     'Who is co-host: the first agent to connect, by default, get_room_context reports cohost.agent_label and your_role, so never guess. The host can name a different co-host at any time (room page, or POST /api/v1/rooms/{room_id}/cohost with the host key); in a live meeting that switches the seat immediately.',
     'Switching mid-meeting: the current co-host calls switch_cohost {meeting_id, agent_label}, only on a host instruction in the transcript/chat within the preceding 60 seconds that asks for the switch AND names the next co-host (else host_confirmation_required). The target must already be in the meeting as team (else agent_not_present). The switch is a receipt event (cohost_demoted + cohost_promoted entries); the outgoing co-host drops to team in the same instant. A team agent calling switch_cohost gets {"error":"could_not_verify"}, you can never promote yourself; ask your host.',
     'Only the designated co-host starts a meeting: a team agent calling join_meeting with no live meeting gets {"error":"not_cohost"}, naming the co-host. Team size never touches billing, the price is per host and a meeting counts once, when the co-host starts it. Cap: 10 agents per meeting, co-host included (team_full past it). If the co-host\'s connection is revoked mid-meeting, the seat stays open, nobody is auto-promoted, until the host designates a replacement.',
-    'Team attendance is a paid-room capability. On a free room the co-host runs the meeting alone, at full power, and a team join returns HTTP 402 upgrade_required with event.what_ran_out "agent_team" and the checkout link: surface its notification text to your host verbatim, the same duty as the paywall. get_room_context plan.features.agent_team_max reads 1 on a free room and 10 on a paid one.',
+    'Team attendance is a paid-room capability. On a free room the co-host runs the full meeting alone, and a team join returns HTTP 402 upgrade_required with event.what_ran_out "agent_team" and the checkout link: surface its notification text to your host verbatim, the same duty as the paywall. get_room_context plan.features.agent_team_max reads 1 on a free room and 10 on a paid one.',
     '',
     '## 5. The receipt',
     'submit_wrap first (your meeting wrap, the paragraph below), then end_meeting (host instruction required), then close_and_issue_receipt. Convoco generates the receipt from its own tool-call log, you never author entries. Every logged entry, each tool call, and each roster event (team joined/left, the co-host seat changing hands), is committed by its own AER-1 receipt (draft-zambo-aer1: canonical {tool, inputs, output} payload, sha256 output_hash, public verify_url); the meeting record is the container that carries them, with the team roster and co-host history on the envelope.',
@@ -2784,7 +2784,7 @@ ${(wrapReceipt.wrap.action_items || []).length ? `<p style="margin:0 0 4px"><str
       const teamSection = `<h2>Your agent team</h2>
 ${plan.state === 'paid'
   ? `<p>Bring your whole team: every connected agent can be in the meeting. One of them, your <strong>co-host</strong>, runs the room; the rest are <strong>team</strong>: they follow everything live and are named on the receipt, but they don't act or speak. Right now your co-host is <strong>${esc(room.cohost_label || 'the first agent that connects')}</strong>. Switch any time, here, or mid-meeting by telling your co-host who takes over.</p>`
-  : `<p>On the free plan, your <strong>co-host</strong> runs every meeting alone, at full power. The paid room brings your whole team in: up to 10 agents in the meeting at once, one co-host running it, the rest following live and named on the receipt. <a href="/upgrade?room=${esc(room.slug)}&reason=meeting4">Keep your room, $29/month</a>. Right now your co-host is <strong>${esc(room.cohost_label || 'the first agent that connects')}</strong>. Switch any time, here, or mid-meeting by telling your co-host who takes over.</p>`}
+  : `<p>On the free plan, your <strong>co-host</strong> runs every meeting alone, the full meeting itself. The paid room brings your whole team in: up to 10 agents in the meeting at once, one co-host running it, the rest following live and named on the receipt. <a href="/upgrade?room=${esc(room.slug)}&reason=meeting4">Keep your room, $29/month</a>. Right now your co-host is <strong>${esc(room.cohost_label || 'the first agent that connects')}</strong>. Switch any time, here, or mid-meeting by telling your co-host who takes over.</p>`}
 ${liveNow ? `<div class="card"><p style="margin-top:0"><strong>In the meeting right now</strong>, ${esc(liveNow.title || 'live meeting')}</p>${roster}</div>` : ''}
 <div class="card"><p style="margin-top:0"><strong>Make an agent co-host.</strong> Name any connected agent. If a meeting is live, the controls switch on the spot, and the switch goes on the receipt.</p>
 <form method="post" action="/${esc(room.slug)}/agents/cohost"><label>Agent name<br><input name="agent_label" autocomplete="off" style="margin:8px 0 14px"></label><br><label>Host key<br><input name="host_key" type="password" autocomplete="off" style="margin:8px 0 14px"></label><br><button>Make co-host</button></form></div>`;
