@@ -29,6 +29,11 @@ class Store {
   }
 
   loadSnapshot(d) {
+    // Replace, never merge: the snapshot is the freshest durable state,
+    // and an entry absent from it (a revoked token, a consumed device
+    // code) must stop existing here too. Merging would resurrect
+    // revocations on any isolate that had hydrated the entry earlier.
+    for (const m of [this.rooms, this.roomsBySlug, this.meetings, this.receipts, this.grades, this.payments, this.hosts, this.webhookEvents, this.usedPaymentNonces, this.deviceCodes, this.userCodes, this.tokens, this.refreshTokens, this.selfTests]) m.clear();
     try {
       for (const [k, v] of Object.entries(d.rooms || {})) { this.rooms.set(k, v); this.roomsBySlug.set(v.slug, k); }
       for (const [k, v] of Object.entries(d.meetings || {})) this.meetings.set(k, v);
@@ -38,8 +43,18 @@ class Store {
       for (const [k, v] of Object.entries(d.hosts || {})) this.hosts.set(k, v);
       for (const [k, v] of Object.entries(d.webhookEvents || {})) this.webhookEvents.set(k, v);
       for (const [k, v] of Object.entries(d.usedPaymentNonces || {})) this.usedPaymentNonces.set(k, v);
-      // Tokens and device codes are intentionally NOT persisted across restarts
-      // in the local build (24h tokens; a restart is a clean re-connect).
+      // Auth state (device codes, tokens, self-test runs) IS persisted:
+      // in the Worker build every isolate cold start is a restart, and a
+      // code or token that exists on only one isolate makes the connect
+      // flow fail at random (production gate, 2026-12-18: approve ->
+      // code_not_found, token -> unauthorized, minutes after issuance).
+      // Expiry and revocation are enforced at read time, so persisting
+      // them changes no security property.
+      for (const [k, v] of Object.entries(d.deviceCodes || {})) this.deviceCodes.set(k, v);
+      for (const [k, v] of Object.entries(d.userCodes || {})) this.userCodes.set(k, v);
+      for (const [k, v] of Object.entries(d.tokens || {})) this.tokens.set(k, v);
+      for (const [k, v] of Object.entries(d.refreshTokens || {})) this.refreshTokens.set(k, v);
+      for (const [k, v] of Object.entries(d.selfTests || {})) this.selfTests.set(k, v);
     } catch (_) { /* fresh store */ }
   }
 
@@ -53,6 +68,11 @@ class Store {
       hosts: Object.fromEntries(this.hosts),
       webhookEvents: Object.fromEntries(this.webhookEvents),
       usedPaymentNonces: Object.fromEntries(this.usedPaymentNonces),
+      deviceCodes: Object.fromEntries(this.deviceCodes),
+      userCodes: Object.fromEntries(this.userCodes),
+      tokens: Object.fromEntries(this.tokens),
+      refreshTokens: Object.fromEntries(this.refreshTokens),
+      selfTests: Object.fromEntries(this.selfTests),
     });
   }
 
