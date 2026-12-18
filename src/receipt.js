@@ -229,6 +229,8 @@ const ACTION_TO_TOOL = {
   team_left: 'team_left',
   cohost_promoted: 'cohost_promoted',
   cohost_demoted: 'cohost_demoted',
+  wrap_submitted: 'submit_wrap',
+  wrap_revised: 'submit_wrap',
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
@@ -241,6 +243,22 @@ function canonicalEntry(e) {
     if (e[k] !== undefined && e[k] !== null) out[k] = e[k];
   }
   return out;
+}
+
+/** The wrap binding hash: sha256 over the canonical JSON of exactly
+ * the agent-authored content {summary, decisions, action_items}. The
+ * submit_wrap log entry carries this hash in its detail, so the
+ * entry's own AER-1 receipt commits to it; the container's wrap
+ * section carries the words themselves, and verifyReceipt recomputes
+ * the hash from those words — words edited after sealing recompute
+ * to a different hash and fail verification, exactly like an edited
+ * entry. The wrap's CONTENT is never an entry and is never minted
+ * as one: the entry commits to the submission event and its hash,
+ * with the same EXECUTED BY CONVOCO provenance as every entry —
+ * Convoco executed the binding; the agent authored the words. */
+function wrapHashOf(content) {
+  const bytes = new TextEncoder().encode(canonicalJson(jsonSafe(content)));
+  return 'sha256:' + sha256HexBytes(bytes);
 }
 
 /**
@@ -273,7 +291,7 @@ function mintEntryReceipt(entry, toolVersion) {
  * each becomes one AER-1 receipt in aer1_receipts (same order as the
  * human-readable entries projection).
  */
-function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl, issuedAt, toolVersion }) {
+function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl, issuedAt, toolVersion, wrap }) {
   const entries = log.filter((e) => RECEIPT_ACTIONS.has(e.action)).map(canonicalEntry);
   const aer1Receipts = entries.map((e) => mintEntryReceipt(e, toolVersion));
   return {
@@ -294,6 +312,21 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
     cohost_history: (meeting.cohost_history || [{ agent_label: meeting.agent_label, from: meeting.started_at, to: meeting.ended_at }]).map((h) => ({ agent_label: h.agent_label, from: h.from, to: h.to || meeting.ended_at })),
     entries,
     aer1_receipts: aer1Receipts,
+    ...(wrap ? {
+      wrap: {
+        kind: 'agent_authored_wrap',
+        label: 'submitted by the agent, sealed by Convoco',
+        note: 'The wrap is the agent\'s own words \u2014 its summary of the meeting, the decisions it recorded, and the action items it listed. Convoco did not verify the wrap\'s contents and does not present them as fact. Convoco sealed them into this receipt unaltered: the wrap_submitted / wrap_revised entries in the verified entry list commit to the wrap\'s sha256 (wrap_hash), and the verifier recomputes that hash from the words in this section, so any later change to the words is detectable. The entries are Convoco\'s own log; the wrap is what the agent said.',
+        submitted_by: wrap.submitted_by,
+        submitted_at: wrap.submitted_at,
+        revision: wrap.revision,
+        wrap_hash: wrap.wrap_hash,
+        summary: wrap.content.summary,
+        decisions: wrap.content.decisions,
+        action_items: wrap.content.action_items,
+        revision_history: wrap.history,
+      },
+    } : {}),
     coverage: {
       covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That — and only that — is what the AER-1 verification below checks.',
       does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one.',
@@ -457,7 +490,35 @@ function verifyReceipt(container, expectedReceiptId) {
       if (mismatch) per[i].failures.push('entries projection does not match the AER-1 committed payload');
     });
   }
+  // The meeting wrap (agent-authored, sealed by Convoco): when the
+  // container carries a wrap section, its words must recompute to
+  // the wrap_hash the section declares, the entry chain must commit
+  // to that hash (the last wrap entry's detail carries it), and the
+  // revision bookkeeping must agree with the entries. When wrap
+  // entries exist but the section is gone, that fails too —
+  // deleting the agent's words must not verify clean.
+  const wrapFailures = [];
+  if (Array.isArray(container.entries)) {
+    const wrapEntries = container.entries.filter((e) => e.action === 'wrap_submitted' || e.action === 'wrap_revised');
+    if (container.wrap) {
+      const w = container.wrap;
+      if (wrapHashOf({ summary: w.summary, decisions: w.decisions, action_items: w.action_items }) !== w.wrap_hash) {
+        wrapFailures.push('wrap content does not recompute to its wrap_hash (the wrap was altered after sealing)');
+      }
+      if (!wrapEntries.length) wrapFailures.push('container carries a wrap but no entry commits to it');
+      else if (!String(wrapEntries[wrapEntries.length - 1].detail || '').includes(String(w.wrap_hash || ''))) wrapFailures.push('the last wrap entry does not commit to the wrap this container carries');
+      if (w.revision !== wrapEntries.length) wrapFailures.push('wrap revision does not match the number of wrap entries');
+      if (Array.isArray(w.revision_history)) {
+        if (w.revision !== w.revision_history.length) wrapFailures.push('wrap revision does not match its revision_history');
+        const tail = w.revision_history[w.revision_history.length - 1];
+        if (!tail || tail.wrap_hash !== w.wrap_hash) wrapFailures.push('wrap revision_history does not end at the current wrap');
+      }
+    } else if (wrapEntries.length) {
+      wrapFailures.push('entries record a wrap submission but the container carries no wrap section');
+    }
+  }
   const failed = per.filter((p) => p.failures.length > 0);
+  if (wrapFailures.length) failed.push({ id: container.receipt_id || null, failures: wrapFailures });
   let aligned = true;
   if (Array.isArray(container.entries) && container.entries.length !== container.aer1_receipts.length) aligned = false;
   const ok = failed.length === 0 && aligned && per.length > 0;
@@ -481,6 +542,7 @@ module.exports = {
   issueReceipt,
   verifyAer1Receipt,
   verifyReceipt,
+  wrapHashOf,
   RECEIPT_ACTIONS,
   ACTION_TO_TOOL,
   AER1_SCHEMA_VERSION,
