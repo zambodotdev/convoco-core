@@ -234,7 +234,7 @@ const ACTION_TO_TOOL = {
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
-const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'target_url', 'result'];
+const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result'];
 
 /** Build one canonical log entry: fixed key order, undefined fields omitted. */
 function canonicalEntry(e) {
@@ -271,6 +271,14 @@ function mintEntryReceipt(entry, toolVersion) {
   const toolName = ACTION_TO_TOOL[entry.action];
   const inputs = { detail: entry.detail, instructed_by: entry.instructed_by };
   if (entry.target_url !== undefined && entry.target_url !== null) inputs.target_url = entry.target_url;
+  // Gate-basis stamps (publicly conceded gaps, 2026-12-18): a host-only
+  // action's entry commits to the instruction channel and the host's
+  // actual line that passed the gate; a cohost_promoted entry commits
+  // to the incoming agent's grade of record. Committed in the AER-1
+  // inputs, so the stamps are hash-bound like every other field.
+  if (entry.instruction_channel !== undefined && entry.instruction_channel !== null) inputs.instruction_channel = entry.instruction_channel;
+  if (entry.instruction_line !== undefined && entry.instruction_line !== null) inputs.instruction_line = entry.instruction_line;
+  if (entry.grade !== undefined && entry.grade !== null) inputs.grade = entry.grade;
   const raw = canonicalPayloadBytes(toolName, inputs, entry.result == null ? '' : entry.result);
   return {
     id: newReceiptId(),
@@ -329,7 +337,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
     } : {}),
     coverage: {
       covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That — and only that — is what the AER-1 verification below checks.',
-      does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one.',
+      does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one. Named exclusions, so there is no guessing: this receipt does not cover audio intelligibility (whether spoken words were clear or audible), speaker identity (whether a voice was the person it sounded like), or screen-content intent (what anything shown on a screen was meant to convey).',
     },
     aer1: {
       standard: 'AER-1 (draft-zambo-aer1)',

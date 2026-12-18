@@ -314,7 +314,8 @@ function applyCohostSwitch(room, meeting, newLabel) {
   meeting.cohost_label = newLabel;
   room.cohost_label = newLabel;
   logTool(meeting, { action: 'cohost_demoted', detail: `${oldLabel} handed the co-host controls to ${newLabel} on the host's instruction`, instructed_by: 'host', result: 'team' });
-  logTool(meeting, { action: 'cohost_promoted', detail: `${newLabel} took the co-host controls from ${oldLabel} on the host's instruction`, instructed_by: 'host', result: 'co-host' });
+  const gradeRec = store.grades.get(`${room.room_id}::${newLabel}`);
+  logTool(meeting, { action: 'cohost_promoted', detail: `${newLabel} took the co-host controls from ${oldLabel} on the host's instruction`, instructed_by: 'host', result: 'co-host', ...(gradeRec ? { grade: { grade: gradeRec.grade, tested_at: gradeRec.tested_at, expires_at: gradeRec.expires_at } } : {}) });
   if (typeof plumbing.handoverCohost === 'function') { try { plumbing.handoverCohost(meeting, `${newLabel} · Convoco co-host`); } catch (_) { /* tile rename is cosmetic; the roster is the record */ } }
   store.save();
   return true;
@@ -847,6 +848,29 @@ function hostInstructionRecent(meeting, pattern, windowMs) {
     || meeting.events.some((e) => e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts) && pattern.test(e.text || ''));
 }
 
+/** The host instruction that passes a guardrail gate, as evidence:
+ *  the most recent matching host line and the channel it arrived on
+ *  ('transcript' | 'chat'), or null. Host-only actions stamp this on
+ *  their receipt entries — the gate's basis belongs in the record,
+ *  not just its timestamp. (Publicly conceded gap, 2026-12-18.) */
+function hostInstructionEvidence(meeting, pattern, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  const horizon = Date.now() + 5000;
+  const inWindow = (ts) => { const t = new Date(ts).getTime(); return t >= cutoff && t <= horizon; };
+  let best = null;
+  for (const l of meeting.transcript) {
+    if (l.speaker_role === 'host' && inWindow(l.ts) && pattern.test(l.text)) {
+      if (!best || new Date(l.ts).getTime() > new Date(best.ts).getTime()) best = { channel: 'transcript', text: l.text, ts: l.ts };
+    }
+  }
+  for (const e of meeting.events) {
+    if (e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts) && pattern.test(e.text || '')) {
+      if (!best || new Date(e.ts).getTime() > new Date(best.ts).getTime()) best = { channel: 'chat', text: e.text || '', ts: e.ts };
+    }
+  }
+  return best;
+}
+
 async function toolSpeak(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'live') return { error: 'meeting_not_live' };
@@ -975,10 +999,11 @@ async function toolAdmitGuest(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   const guest = capStr(ctx.params.guest || '', 200);
   const named = (m.expected_participants || []).some((n) => n.toLowerCase() === guest.toLowerCase());
-  const hostNamed = hostInstructionRecent(m, new RegExp(guest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), 5 * 60 * 1000);
+  const hostEvidence = hostInstructionEvidence(m, new RegExp(guest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), 5 * 60 * 1000);
+  const hostNamed = !!hostEvidence;
   if (!named && !hostNamed) return { error: 'host_confirmation_required', detail: 'Admit only guests the host named, or get the host to name them in the meeting first.' };
   await plumbing.admitGuest(m, guest);
-  logTool(m, { action: 'admitted_guest', detail: `Admitted guest ${guest}`, instructed_by: 'host', result: 'admitted' });
+  logTool(m, { action: 'admitted_guest', detail: `Admitted guest ${guest}`, instructed_by: 'host', result: 'admitted', ...(hostEvidence ? { instruction_channel: hostEvidence.channel, instruction_line: capStr(hostEvidence.text, 500) } : {}) });
   return { admitted: true, guest };
 }
 async function toolEndMeeting(ctx) {
@@ -994,12 +1019,13 @@ async function toolEndMeeting(ctx) {
   // and a host who ends the meeting in Spanish, Portuguese, French,
   // German, Italian, Dutch, Japanese, Chinese, or Korean must trip the
   // same guardrail as "end the meeting". (Keyword heuristic, as before.)
-  if (!hostInstructionRecent(m, /end|wrap up|close|receipt|termina|terminer|conclu|finaliz|cierr|recibo|encerr|reçu|clôtur|beend|quittung|終了|終わ|領収書|閉じ|结束|收据|종료|영수증|끝내|ricevuta|chiudi|beëindig|afsluit/i, 60 * 1000)) {
+  const endEvidence = hostInstructionEvidence(m, /end|wrap up|close|receipt|termina|terminer|conclu|finaliz|cierr|recibo|encerr|reçu|clôtur|beend|quittung|終了|終わ|領収書|閉じ|结束|收据|종료|영수증|끝내|ricevuta|chiudi|beëindig|afsluit/i, 60 * 1000);
+  if (!endEvidence) {
     return { error: 'host_confirmation_required', detail: 'end_meeting executes only on a host instruction in the transcript or chat within the preceding 60 seconds. Ask the host out loud.' };
   }
   const r = await plumbing.endMeeting(m);
   m.status = 'ended'; m.ended_at = r.ended_at;
-  logTool(m, { action: 'ended', detail: 'Meeting ended on host instruction', instructed_by: 'host', result: 'ended' });
+  logTool(m, { action: 'ended', detail: 'Meeting ended on host instruction', instructed_by: 'host', result: 'ended', ...(endEvidence ? { instruction_channel: endEvidence.channel, instruction_line: capStr(endEvidence.text, 500) } : {}) });
   return { ended_at: m.ended_at, meeting_id: m.meeting_id };
 }
 async function toolSwitchCohost(ctx) {

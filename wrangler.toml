@@ -67,6 +67,18 @@ crons = ["23 * * * *"]
 
 [vars]
 BASE_URL = "https://convoco.tech"
+# Meeting plumbing (production gate, 2026-12-18): the shipped product
+# is the Convoco ROOM — the simulated adapter is the room engine, and
+# the Recall real-call adapter is selected ONLY in the vendor session
+# that also sets RECALL_API_KEY (vendor-plumbing.md §D: flip and key
+# in the same session, fail-closed otherwise). On 2026-12-18 the live
+# Worker answered the self-test plumbing probe ok:false for every
+# platform (grades collapsed to "cannot run", no new meeting could
+# start) — the signature of PLUMBING_ADAPTER=recall reaching the live
+# env WITHOUT the key. This empty var pins the intended state in the
+# deploy source of truth; when the vendor session lands, set it to
+# "recall" HERE, in the same commit that provisions the key.
+PLUMBING_ADAPTER = ""
 ALLOW_SIMULATE = "0"
 ALLOW_TEST_PAYMENTS = "0"
 PAYPAL_PLAN_ID = "P-5U4875009P1733714NMSHSZY"
