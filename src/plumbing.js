@@ -386,6 +386,20 @@ class RecallPlumbingAdapter {
       metadata: { convoco_meeting_id: meeting.meeting_id },
       automatic_audio_output: { in_call_recording: { data: { kind: 'mp3', b64_data: SILENCE_MP3_B64 } } },
       recording_config: {
+        /* Recording layout + separate artifacts (recall-layout-
+         * finding.md, from Recall's "Video Layouts" and async
+         * separate-videos docs): the default speaker_view mixed
+         * recording follows the active speaker and kept landing on
+         * the camera-off host's name-tile fallback frame, losing the
+         * bot's screenshare for whole calls. gallery_view_v2 shows
+         * the full gallery at all times instead, and
+         * video_separate_mp4 makes Recall emit per-participant
+         * videos plus a dedicated Screen Share Video as separate
+         * artifacts, harvested in endMeeting — the share as its own
+         * file, not a mixed-layout gamble. */
+        video_mixed_layout: 'gallery_view_v2',
+        video_mixed_participant_video_when_screenshare: 'overlap',
+        video_separate_mp4: {},
         transcript: { provider: { recallai_streaming: {} } },
         realtime_endpoints: endpoints,
         /* Recall EXCLUDES the bot's own audio from the call recording
@@ -588,8 +602,63 @@ class RecallPlumbingAdapter {
         if (Date.now() > deadline) break;
         await sleep(3000);
       }
+      // Separate artifacts (per-participant videos + the dedicated
+      // Screen Share Video) process on their own clock; harvest them
+      // into the same vendor record.
+      await this._harvestSeparateVideos(meeting);
     }
     return { ended_at };
+  }
+
+  /* Separate-artifact harvest (Recall's async separate-videos
+   * guide): because join() requests video_separate_mp4, a finished
+   * recording also yields per-participant videos and a dedicated
+   * Screen Share Video. The list endpoint returns one object per
+   * artifact stream; each object's data.download_url serves a JSON
+   * index of parts, and each part carries its own download_url plus
+   * a type of "webcam" | "screenshare". The screenshare part is
+   * stored as meeting.vendor.screen_share_download_url — the share
+   * as its own artifact, alongside the mixed MP4 — and every part
+   * found is listed on meeting.vendor.video_separate. Best-effort
+   * like the rest of the harvest: the artifacts process on their
+   * own clock, so this polls briefly and never fails the end. */
+  async _harvestSeparateVideos(meeting) {
+    const recordingId = meeting.vendor && meeting.vendor.recording_id;
+    if (!recordingId) return;
+    const deadline = Date.now() + Math.min(this.harvestTimeoutMs, 30000);
+    for (;;) {
+      try {
+        const list = await this._req('GET', `/api/v1/video_separate?recording_id=${encodeURIComponent(recordingId)}`);
+        const items = Array.isArray(list) ? list : (list && Array.isArray(list.results) ? list.results : []);
+        const parts = [];
+        for (const item of items) {
+          const indexUrl = item && item.data && item.data.download_url;
+          if (!indexUrl) continue;
+          const res = await this._fetch(indexUrl);
+          if (!res.ok) continue;
+          const idx = await res.json().catch(() => null);
+          const rows = Array.isArray(idx) ? idx : (idx && Array.isArray(idx.results) ? idx.results : []);
+          for (const p of rows) {
+            if (!p || !p.download_url) continue;
+            parts.push({
+              type: typeof p.type === 'string' ? p.type : 'unknown',
+              participant: capStr((p.participant && p.participant.name) || '', 200) || null,
+              start_timestamp: typeof p.start_timestamp === 'number' ? p.start_timestamp : null,
+              duration: typeof p.duration === 'number' ? p.duration : null,
+              download_url: p.download_url,
+            });
+          }
+        }
+        if (parts.length) {
+          meeting.vendor.video_separate = parts;
+          const share = parts.find((p) => p.type === 'screenshare');
+          if (share) meeting.vendor.screen_share_download_url = share.download_url;
+          return;
+        }
+      } catch (_) { /* best-effort; the leave already happened */ }
+      if (Date.now() > deadline) return;
+      await sleep(3000);
+    }
   }
 
   async pollTranscript(meeting, cursor) {
