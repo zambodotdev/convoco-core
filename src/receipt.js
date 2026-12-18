@@ -324,7 +324,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       wrap: {
         kind: 'agent_authored_wrap',
         label: 'submitted by the agent, sealed by Convoco',
-        note: 'The wrap is the agent\'s own words \u2014 its summary of the meeting, the decisions it recorded, and the action items it listed. Convoco did not verify the wrap\'s contents and does not present them as fact. Convoco sealed them into this receipt unaltered: the wrap_submitted / wrap_revised entries in the verified entry list commit to the wrap\'s sha256 (wrap_hash), and the verifier recomputes that hash from the words in this section, so any later change to the words is detectable. The entries are Convoco\'s own log; the wrap is what the agent said.',
+        note: 'The wrap is the agent\'s own words, its summary of the meeting, the decisions it recorded, and the action items it listed. Convoco did not verify the wrap\'s contents and does not present them as fact. Convoco sealed them into this receipt unaltered: the wrap_submitted / wrap_revised entries in the verified entry list commit to the wrap\'s sha256 (wrap_hash), and the verifier recomputes that hash from the words in this section, so any later change to the words is detectable. The entries are Convoco\'s own log; the wrap is what the agent said.',
         submitted_by: wrap.submitted_by,
         submitted_at: wrap.submitted_at,
         revision: wrap.revision,
@@ -336,7 +336,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       },
     } : {}),
     coverage: {
-      covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That — and only that — is what the AER-1 verification below checks.',
+      covers: 'Every entry in this receipt is a tool call Convoco\'s service executed for the named agent, or a roster event (a team agent joining or leaving, the co-host seat changing hands) that Convoco\'s service itself enforced and logged, in this meeting, at the moment it happened. That, and only that, is what the AER-1 verification below checks.',
       does_not_cover: 'Anything done outside Convoco\'s tools is not in this receipt and is never claimed by it: the meeting platform\'s own features or built-in assistant, any other participant, and the named agent\'s work anywhere else. If the platform\'s own assistant took notes or acted in the same call, its record is the platform\'s own, not this one. Named exclusions, so there is no guessing: this receipt does not cover audio intelligibility (whether spoken words were clear or audible), speaker identity (whether a voice was the person it sounded like), or screen-content intent (what anything shown on a screen was meant to convey).',
     },
     aer1: {
@@ -348,7 +348,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
       envelope_note: 'The meeting metadata, the coverage statement, and the entries projection on this container are Convoco envelope fields, outside the AER-1 artifacts. Each AER-1 receipt commits only to its own {tool, inputs, output} payload.',
     },
     verify_url: `${baseUrl}/receipts/${receiptId}`,
-    how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash — or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
+    how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash, or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct.',
     free_meetings_left_after_this_one: freeMeetingsLeft,
     issued_at: issuedAt,
   };

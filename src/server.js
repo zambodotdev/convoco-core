@@ -3300,9 +3300,9 @@ ${rows || '<p class="muted">No meetings yet — a receipt lands here after every
         if (wantsHtml) {
           const inner = `<div class="rc-page"><p class="rc-eyebrow" style="color:#C6F24E">CONVOCO RECEIPT</p>
 <h1>That receipt doesn’t exist.</h1>
-<p>No receipt with this link has been issued. Check the link for typos — a genuine Convoco receipt opens a page that says <strong>Verified.</strong> at the top, and its record checks out in public, for anyone. If someone sent you this link as proof of a meeting, it proves nothing.</p>
-<div class="rc-door"><h2 style="margin-top:0">Run your own meetings like this</h2><p>Bring your own agent — it joins your Zoom, Meet, or Teams call, does the work live, and hands you a receipt anyone can check. First 3 meetings free, up to an hour each, no card. Then $29/month per host. Guests always free.</p><a class="rc-btn" href="/claim">Claim your room</a></div></div>`;
-          return send(res, 404, pageShell('Convoco — receipt not found', inner), 'html');
+<p>No receipt with this link has been issued. Check the link for typos, a genuine Convoco receipt opens a page that says <strong>Verified.</strong> at the top, and its record checks out in public, for anyone. If someone sent you this link as proof of a meeting, it proves nothing.</p>
+<div class="rc-door"><h2 style="margin-top:0">Run your own meetings like this</h2><p>Bring your own agent, it joins your Zoom, Meet, or Teams call, does the work live, and hands you a receipt anyone can check. First 3 meetings free, up to an hour each, no card. Then $29/month per host. Guests always free.</p><a class="rc-btn" href="/claim">Claim your room</a></div></div>`;
+          return send(res, 404, pageShell('Convoco · receipt not found', inner), 'html');
         }
         return send(res, 404, { error: 'receipt_not_found' });
       }
@@ -3337,28 +3337,28 @@ ${rows || '<p class="muted">No meetings yet — a receipt lands here after every
       const hero = `<div class="rc-hero"><div class="rc-verdict"><div class="rc-mark${v.ok ? '' : ' bad'}" aria-hidden="true">${v.ok ? '✓' : '!'}</div><div>
 <p class="rc-eyebrow" style="margin-top:0;${v.ok ? 'color:#C6F24E' : 'color:#FFB4A6'}">CONVOCO RECEIPT · ${v.ok ? 'ENTRIES VERIFIED' : 'HASH MISMATCH'}</p>
 <h1${v.ok ? '' : ' class="rc-badword"'}>${v.ok ? 'Verified.' : 'This record does not check out.'}</h1>
-<p style="margin:0">${v.ok ? 'Every action on this receipt was checked against its own AER-1 receipt and matches, byte for byte. This is the record exactly as Convoco sealed it when the meeting ended.' : 'At least one entry on this copy fails its AER-1 check, so this copy was changed after Convoco sealed it — or it was never genuine. Do not trust it. What failed is listed in the check-it-yourself section below.'}</p>
+<p style="margin:0">${v.ok ? 'Every action on this receipt was checked against its own AER-1 receipt and matches, byte for byte. This is the record exactly as Convoco sealed it when the meeting ended.' : 'At least one entry on this copy fails its AER-1 check, so this copy was changed after Convoco sealed it, or it was never genuine. Do not trust it. What failed is listed in the check-it-yourself section below.'}</p>
 </div></div>
 <div class="rc-facts"><p style="margin-top:0"><strong style="color:#fff;font-size:1.12rem">${esc(r.meeting.title)}</strong></p>
 <p>${esc(platformLabel(r.meeting.platform))} · ${esc(fmtStamp(r.meeting.started_at))} → ${esc(fmtClock(r.meeting.ended_at))}<br>Host: ${esc(r.host)} · Agent: ${v.ok ? `<span class="lime">${esc(r.agent_label)}</span>` : esc(r.agent_label)}</p>
 ${teamLine}</div></div>`;
-      const wrapBlock = r.wrap ? `<div class="card" style="border-style:dashed"><p class="lime" style="font-weight:700;letter-spacing:.04em;margin-top:0">MEETING WRAP — SUBMITTED BY THE AGENT, SEALED BY CONVOCO</p>
-<p class="muted" style="margin-top:0">This wrap is the agent's own words: its summary of the meeting, the decisions it recorded, and the action items it listed. Convoco sealed it into this receipt unaltered — the wrap entries in the verified list above commit to its sha256, so changing a word of it breaks the verification below. Convoco did not verify what the wrap says: the entries are Convoco's verified log; the wrap is what the agent said. Both sit on this page so the difference is visible at a glance.</p>
+      const wrapBlock = r.wrap ? `<div class="card" style="border-style:dashed"><p class="lime" style="font-weight:700;letter-spacing:.04em;margin-top:0">MEETING WRAP · SUBMITTED BY THE AGENT, SEALED BY CONVOCO</p>
+<p class="muted" style="margin-top:0">This wrap is the agent's own words: its summary of the meeting, the decisions it recorded, and the action items it listed. Convoco sealed it into this receipt unaltered, the wrap entries in the verified list above commit to its sha256, so changing a word of it breaks the verification below. Convoco did not verify what the wrap says: the entries are Convoco's verified log; the wrap is what the agent said. Both sit on this page so the difference is visible at a glance.</p>
 <p style="margin:0 0 10px;font-size:1.06rem;color:#EDF0FF">${esc(r.wrap.summary)}</p>
 ${(r.wrap.decisions || []).length ? `<h3>Decisions</h3><ul style="margin:0 0 10px;padding-left:20px">${r.wrap.decisions.map((d) => `<li style="margin:4px 0">${esc(d)}</li>`).join('')}</ul>` : ''}
 ${(r.wrap.action_items || []).length ? `<h3>Action items</h3><ul class="rc-items">${r.wrap.action_items.map((a) => `<li><span class="rc-owner">${esc(a.owner)}</span><span>${esc(a.task)}</span></li>`).join('')}</ul>` : ''}
-<p class="muted" style="margin-bottom:0">Submitted by ${esc(r.wrap.submitted_by)} · revision ${esc(r.wrap.revision)} · ${esc(fmtStamp(r.wrap.submitted_at))}${r.wrap.revision > 1 ? ' · earlier revisions were replaced by the agent before this receipt was issued — every submission and replacement is an entry in the verified list above' : ''}</p></div>` : '';
+<p class="muted" style="margin-bottom:0">Submitted by ${esc(r.wrap.submitted_by)} · revision ${esc(r.wrap.revision)} · ${esc(fmtStamp(r.wrap.submitted_at))}${r.wrap.revision > 1 ? ' · earlier revisions were replaced by the agent before this receipt was issued, every submission and replacement is an entry in the verified list above' : ''}</p></div>` : '';
       const coverageBlock = r.coverage ? `<div class="card"><h2 style="margin-top:0">What this receipt covers</h2><p>${esc(r.coverage.covers)}</p><div style="border:1px solid #26306B;border-radius:10px;padding:14px 16px;background:#0D1330"><h3 style="margin-top:0">What it does not cover</h3><p style="margin-bottom:0">${esc(r.coverage.does_not_cover)}</p></div></div>` : '';
       const entryRows = r.entries.map((e) => `<tr><th scope="row">${esc(e.ts)}</th><td>${esc(e.action)}</td><td>${esc(e.detail)}${e.target_url ? `<br><span class="muted">${esc(e.target_url)}</span>` : ''}</td><td>${esc(e.instructed_by)}</td><td>${esc(e.result)}</td></tr>`).join('');
-      const failList = !v.ok && v.failures && v.failures.length ? `<p style="margin:12px 0 4px"><strong>What failed:</strong></p><ul style="margin:0 0 8px;padding-left:20px">${v.failures.map((f) => `<li><code>${esc(f.id || 'container')}</code> — ${f.failures.map((x) => esc(x)).join('; ')}</li>`).join('')}</ul>` : '';
-      const checkBlock = `<details class="rc-check"><summary>Check it yourself — the exact entries and the AER-1 math</summary><div class="card">
-<p style="margin-top:0">Every action above is committed by its own AER-1 receipt (draft-zambo-aer1) — sha256 over its canonical {tool, inputs, output} payload. The exact entry list those hashes commit to:</p>
+      const failList = !v.ok && v.failures && v.failures.length ? `<p style="margin:12px 0 4px"><strong>What failed:</strong></p><ul style="margin:0 0 8px;padding-left:20px">${v.failures.map((f) => `<li><code>${esc(f.id || 'container')}</code>: ${f.failures.map((x) => esc(x)).join('; ')}</li>`).join('')}</ul>` : '';
+      const checkBlock = `<details class="rc-check"><summary>Check it yourself · the exact entries and the AER-1 math</summary><div class="card">
+<p style="margin-top:0">Every action above is committed by its own AER-1 receipt (draft-zambo-aer1), sha256 over its canonical {tool, inputs, output} payload. The exact entry list those hashes commit to:</p>
 <div class="tablewrap"><table><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Detail</th><th scope="col">Instructed by</th><th scope="col">Result</th></tr>${entryRows}</table></div>
 <div class="tablewrap" style="margin-top:14px"><table><tr><th scope="col">Tool</th><th scope="col">AER-1 receipt id</th><th scope="col">output_hash</th></tr>${(r.aer1_receipts || []).map((x) => `<tr><td>${esc(x.tool.name)}</td><td><code>${esc(x.id)}</code></td><td><code>${esc(x.output_hash)}</code></td></tr>`).join('')}</table></div>
-<p style="margin:12px 0 0">${v.ok ? '<span class="lime">AER-1 check: MATCHES — every entry receipt verifies; this record is unaltered.</span>' : 'AER-1 check: MISMATCH — do not trust this copy.'}</p>
+<p style="margin:12px 0 0">${v.ok ? '<span class="lime">AER-1 check: MATCHES, every entry receipt verifies; this record is unaltered.</span>' : 'AER-1 check: MISMATCH, do not trust this copy.'}</p>
 ${failList}
-${r.wrap ? `<p class="muted">Wrap sha256: <code>${esc(r.wrap.wrap_hash)}</code> — the verifier recomputes it from the wrap's words above; edited words fail.</p>` : ''}
-<p class="muted">Check them yourself: base64-decode a receipt's canonical_bytes, recompute its sha256, and compare with its output_hash — or take <a href="?format=json">the raw receipt JSON</a> (this same page, unformatted) and run the AER-1 reference verifier over it. The standard behind these receipts is public: AER-1 (draft-zambo-aer1), with a public test corpus at <a href="https://zambo.dev/aer1/corpus.json">zambo.dev/aer1/corpus.json</a> — the check does not rest on Convoco's word alone.</p>
+${r.wrap ? `<p class="muted">Wrap sha256: <code>${esc(r.wrap.wrap_hash)}</code>, the verifier recomputes it from the wrap's words above; edited words fail.</p>` : ''}
+<p class="muted">Check them yourself: base64-decode a receipt's canonical_bytes, recompute its sha256, and compare with its output_hash, or take <a href="?format=json">the raw receipt JSON</a> (this same page, unformatted) and run the AER-1 reference verifier over it. The standard behind these receipts is public: AER-1 (draft-zambo-aer1), with a public test corpus at <a href="https://zambo.dev/aer1/corpus.json">zambo.dev/aer1/corpus.json</a>, the check does not rest on Convoco's word alone.</p>
 </div></details>`;
       const inner = `<div class="rc-page">${hero}
 <p class="muted">The meeting details above are Convoco's record of the meeting. What the verification covers is the action list below: every entry is committed by its own AER-1 receipt, checked in the section at the bottom of this page.</p>
@@ -3367,8 +3367,8 @@ ${r.wrap ? `<p class="muted">Wrap sha256: <code>${esc(r.wrap.wrap_hash)}</code> 
 ${wrapBlock}
 ${coverageBlock}
 ${checkBlock}
-<p class="muted">Receipt ${esc(r.receipt_id)} · Issued ${esc(fmtStamp(r.issued_at))} · Free meetings left after this one: ${esc(r.free_meetings_left_after_this_one)} · Generated by Convoco from its own server-side log — the agent never writes entries.</p>
-<div class="rc-door"><h2 style="margin-top:0">Run your own meetings like this</h2><p>Bring your own agent — it joins your Zoom, Meet, or Teams call, does the work live, and hands you a receipt like this one. First 3 meetings free, up to an hour each, no card. Then $29/month per host. Guests always free.</p><a class="rc-btn" href="/claim">Claim your room</a></div>
+<p class="muted">Receipt ${esc(r.receipt_id)} · Issued ${esc(fmtStamp(r.issued_at))} · Free meetings left after this one: ${esc(r.free_meetings_left_after_this_one)} · Generated by Convoco from its own server-side log, the agent never writes entries.</p>
+<div class="rc-door"><h2 style="margin-top:0">Run your own meetings like this</h2><p>Bring your own agent, it joins your Zoom, Meet, or Teams call, does the work live, and hands you a receipt like this one. First 3 meetings free, up to an hour each, no card. Then $29/month per host. Guests always free.</p><a class="rc-btn" href="/claim">Claim your room</a></div>
 </div>`;
       return send(res, 200, pageShell(`Convoco receipt ${r.receipt_id}`, inner), 'html');
     }
