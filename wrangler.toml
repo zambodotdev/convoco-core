@@ -42,6 +42,23 @@ routes = [
 binding = "CONVOCO_KV"
 id = "12a8c78f7e354991a67b735c62f1a549"
 
+# State lives in ONE Durable Object (class ConvocoState in
+# src/index.mjs), not in the KV snapshot: the production gate proved
+# the whole-blob KV design loses data across isolates (an isolate
+# hydrating a stale snapshot clobbers newer state on its next save,
+# and KV reads lag writes across colos). The DO is the single
+# strongly-consistent home; on first run it seeds once from the
+# legacy KV snapshot so existing rooms carry over. KV remains bound
+# for that seed and for the no-binding fallback path.
+[durable_objects]
+bindings = [
+  { name = "CONVOCO_STATE", class_name = "ConvocoState" }
+]
+
+[[migrations]]
+tag = "v1-convoco-state"
+new_sqlite_classes = ["ConvocoState"]
+
 [vars]
 BASE_URL = "https://convoco.tech"
 ALLOW_SIMULATE = "0"

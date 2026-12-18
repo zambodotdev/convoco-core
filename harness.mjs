@@ -1,13 +1,40 @@
 /**
  * Local harness: runs the Worker build (worker/src/index.mjs) under
- * Node's Fetch API with a Map-backed fake KV, behind a plain HTTP
- * listener, so the reference agent client can run against the Worker
- * code path unchanged. This is a test rig, not a deployment.
+ * Node's Fetch API with a Map-backed fake KV and a fake Durable
+ * Object namespace (one in-process ConvocoState instance, Map-backed
+ * storage), behind a plain HTTP listener, so the reference agent
+ * client can run against the Worker code path unchanged. This is a
+ * test rig, not a deployment.
  * Usage: node worker/harness.mjs [port]
  */
 import http from 'node:http';
 
-const worker = (await import('./src/index.mjs')).default;
+const workerMod = await import('./src/index.mjs');
+const worker = workerMod.default;
+
+/** Fake Durable Object namespace: idFromName/get in the shape the
+ *  entry expects, one persistent ConvocoState instance per name,
+ *  backed by Map storage with the DO storage get/put/delete surface. */
+function makeFakeStateNamespace(StateClass, doEnv) {
+  const instances = new Map();
+  return {
+    idFromName(name) { return String(name); },
+    get(id) {
+      const key = String(id);
+      if (!instances.has(key)) {
+        const data = new Map();
+        const storage = {
+          async get(k) { return data.has(k) ? data.get(k) : undefined; },
+          async put(k, v) { data.set(k, v); },
+          async delete(k) { return data.delete(k); },
+        };
+        instances.set(key, new StateClass({ storage }, doEnv));
+      }
+      const instance = instances.get(key);
+      return { fetch: (request) => instance.fetch(request) };
+    },
+  };
+}
 
 const PORT = parseInt(process.argv[2] || '8793', 10);
 const BASE = `http://localhost:${PORT}`;
@@ -21,6 +48,7 @@ const env = {
     async put(k, v) { kvData.set(k, String(v)); },
   },
 };
+env.CONVOCO_STATE = makeFakeStateNamespace(workerMod.ConvocoState, env);
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -44,4 +72,4 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: 'harness', detail: e.message }));
   }
 });
-server.listen(PORT, () => console.log(`convoco worker harness on ${BASE} (fake KV, test env)`));
+server.listen(PORT, () => console.log(`convoco worker harness on ${BASE} (fake KV + fake DO, test env)`));

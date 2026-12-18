@@ -2,13 +2,19 @@
  * Two-isolate regression test for the production state bugs the live
  * gate caught on 2026-12-18. Cloudflare serves consecutive requests
  * from different isolates, and each isolate is a separate module
- * instance whose only shared state is KV. The original build hydrated
- * once per isolate and never persisted auth state, so the connect
- * flow failed at random in production while every single-process
- * test passed. This test copies the Worker build into two separate
- * directories (two real module instances), shares ONE fake KV
- * between them, and runs the connect flow alternating isolates at
- * every step, in production posture (no simulate, no test payments).
+ * instance. The KV-snapshot builds failed at random in production
+ * while every single-process test passed: v1 hydrated once per
+ * isolate and never persisted auth state; v2 re-hydrated per request
+ * but KV reads lag writes across colos, so an isolate could hydrate
+ * a pre-write snapshot and clobber newer state on its next save.
+ * The fix is the topology this test models: both isolates are
+ * stateless front doors routing to ONE shared Durable Object
+ * instance (the fake namespace below, backed by isoA's ConvocoState
+ * class — production likewise runs exactly one copy of the code
+ * inside the object). The connect flow alternates isolates at every
+ * step, in production posture (no simulate, no test payments), and
+ * must hold end to end. One fake KV is shared too: it is the DO's
+ * one-time seed source, nothing more.
  * Run: node worker/test-isolates.mjs
  */
 import fs from 'node:fs';
@@ -28,11 +34,38 @@ const fakeKV = {
   async put(k, v) { kvData.set(k, String(v)); },
 };
 const BASE = 'http://isolates.test';
-function makeEnv() {
-  return { BASE_URL: BASE, ALLOW_SIMULATE: '0', ALLOW_TEST_PAYMENTS: '0', CONVOCO_KV: fakeKV };
-}
-const isoA = (await import(pathToFileURL(path.join(tmp, 'isoA', 'index.mjs')).href)).default;
+const isoAMod = await import(pathToFileURL(path.join(tmp, 'isoA', 'index.mjs')).href);
+const isoA = isoAMod.default;
 const isoB = (await import(pathToFileURL(path.join(tmp, 'isoB', 'index.mjs')).href)).default;
+
+/** Fake Durable Object namespace (same shape as worker/harness.mjs),
+ *  shared by BOTH isolates: one persistent ConvocoState instance —
+ *  the single state home the production topology gives every isolate. */
+function makeFakeStateNamespace(StateClass, doEnv) {
+  const instances = new Map();
+  return {
+    idFromName(name) { return String(name); },
+    get(id) {
+      const key = String(id);
+      if (!instances.has(key)) {
+        const data = new Map();
+        const storage = {
+          async get(k) { return data.has(k) ? data.get(k) : undefined; },
+          async put(k, v) { data.set(k, v); },
+          async delete(k) { return data.delete(k); },
+        };
+        instances.set(key, new StateClass({ storage }, doEnv));
+      }
+      const instance = instances.get(key);
+      return { fetch: (request) => instance.fetch(request) };
+    },
+  };
+}
+const doEnv = { BASE_URL: BASE, ALLOW_SIMULATE: '0', ALLOW_TEST_PAYMENTS: '0', CONVOCO_KV: fakeKV };
+const sharedState = makeFakeStateNamespace(isoAMod.ConvocoState, doEnv);
+function makeEnv() {
+  return { BASE_URL: BASE, ALLOW_SIMULATE: '0', ALLOW_TEST_PAYMENTS: '0', CONVOCO_KV: fakeKV, CONVOCO_STATE: sharedState };
+}
 
 const results = [];
 function check(name, ok, detail) {
