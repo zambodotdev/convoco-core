@@ -494,20 +494,24 @@ class RecallPlumbingAdapter {
     return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration };
   }
 
-  async _outputMedia(meeting, url) {
+  async _outputMedia(meeting, url, source = 'screenshare') {
     const botId = this._botId(meeting);
     /* The Output Media ENDPOINT takes the media sources at the body's
-     * TOP level ({ screenshare: {...} }) — `output_media` is only the
-     * Create Bot config field's name. The adapter originally wrapped
-     * the body in `output_media`, replaying the Create Bot shape
-     * against the endpoint; Recall answered 2xx and did nothing (its
-     * serializers ignore unrecognized fields), so the 2026-12-18
-     * real-join proof's share silently never happened while the tool
-     * reported shown:true. Shape per Recall's current endpoint cURL
-     * (share-a-webpage guide + meeting-agents tools guide); the
-     * rehearsal mock now rejects the wrapped shape outright. */
+     * TOP level ({ screenshare: {...} } or { camera: {...} }) —
+     * `output_media` is only the Create Bot config field's name. The
+     * adapter originally wrapped the body in `output_media`, replaying
+     * the Create Bot shape against the endpoint; Recall answered 2xx
+     * and did nothing (its serializers ignore unrecognized fields), so
+     * the 2026-12-18 real-join proof's share silently never happened
+     * while the tool reported shown:true. Shape per Recall's current
+     * endpoint cURL (share-a-webpage guide + meeting-agents tools
+     * guide); the rehearsal mock now rejects the wrapped shape
+     * outright. The `camera` source is the same webpage shape under
+     * the camera key: the page becomes the bot's own camera feed
+     * (Recall's "share a webpage via camera or screenshare" guide
+     * documents both keys with identical kind/config). */
     await this._req('POST', `/api/v1/bot/${botId}/output_media/`, {
-      screenshare: { kind: 'webpage', config: { url } },
+      [source]: { kind: 'webpage', config: { url } },
     });
   }
 
@@ -526,7 +530,17 @@ class RecallPlumbingAdapter {
 
   async pullUp(meeting, url) {
     this._needConfig();
-    await this._outputMedia(meeting, String(url || ''));
+    /* Presentation mode (meeting preset/config, default 'screenshare'):
+     * 'camera_page' presents the page as the bot's CAMERA feed instead
+     * of as its screenshare. The screenshare is not in the vendor
+     * recording contract (recall-layout-finding.md: bot video in
+     * recordings is undocumented, and the mixed recording kept framing
+     * the host's fallback tile), but the bot's camera IS a participant
+     * video — a speaking bot whose camera is the page gives the
+     * recording a participant feed that is the page itself. The
+     * screenshare path stays the default and is untouched. */
+    const source = meeting && meeting.presentation === 'camera_page' ? 'camera' : 'screenshare';
+    await this._outputMedia(meeting, String(url || ''), source);
     return { shown: true };
   }
 
