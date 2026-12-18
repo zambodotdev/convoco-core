@@ -364,11 +364,32 @@ class RecallPlumbingAdapter {
     }
   }
 
+  /* Room-only meetings (swarm B7): for a platform the live-call
+   * route does not reach, the meeting runs in the Convoco room —
+   * the path connect.md §4c describes and join_capability discloses
+   * before the join. No bot is created; the room is the meeting
+   * place, and the actions below act in the room exactly as the
+   * simulated adapter's in-room meeting does. The vendor record
+   * says so (provider 'room_only'), so the meeting record and the
+   * receipt never pretend a call was joined. */
+  _isRoomOnly(meeting) {
+    return !!(meeting && meeting.vendor && meeting.vendor.provider === 'room_only');
+  }
+
   async join(meeting, displayName) {
-    this._needConfig();
     const platform = meeting.platform || platformFromUrl(meeting.join_url);
     if (!platform) throw new Error(`Cannot determine the meeting platform from ${meeting.join_url || 'the join URL'}.`);
-    if (!LIVE_CALL_PLATFORMS.includes(platform)) throw new Error(`The live-call plumbing route does not reach ${platformLabel(platform)} calls yet; this meeting runs in the Convoco room instead. No bot was sent to the call.`);
+    if (!LIVE_CALL_PLATFORMS.includes(platform)) {
+      meeting.vendor = { provider: 'room_only', bot_id: null, bot_name: displayName, region: this.region };
+      // Synthetic host seat (swarm D7), exactly as in the sim
+      // adapter: the seat's presence is not a human's presence.
+      meeting.participants = [
+        { name: meeting.host_display_name, role: 'host', synthetic: true },
+        { name: displayName, role: 'agent' },
+      ];
+      return { status: 'joined', display_name: displayName };
+    }
+    this._needConfig();
     const endpoints = [];
     if (this.baseUrl && this.ingestSecret) {
       // Recall's Create Bot schema takes url + events at the endpoint's
@@ -495,6 +516,12 @@ class RecallPlumbingAdapter {
   }
 
   async speak(meeting, text) {
+    if (this._isRoomOnly(meeting)) {
+      const spoken_at = new Date().toISOString();
+      meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
+      const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
+      return { spoken_at, duration_seconds: duration };
+    }
     this._needConfig();
     const botId = this._botId(meeting);
     const audio = await this._synthesize(text);
@@ -524,6 +551,7 @@ class RecallPlumbingAdapter {
   }
 
   async share(meeting, source) {
+    if (this._isRoomOnly(meeting)) return { shared: true };
     this._needConfig();
     const s = String(source || '');
     if (/^https?:\/\//i.test(s)) { await this._outputMedia(meeting, s); return { shared: true }; }
@@ -537,6 +565,7 @@ class RecallPlumbingAdapter {
   }
 
   async pullUp(meeting, url) {
+    if (this._isRoomOnly(meeting)) return { shown: true };
     this._needConfig();
     /* Presentation mode (meeting preset/config, default 'screenshare'):
      * 'camera_page' presents the page as the bot's CAMERA feed instead
@@ -553,6 +582,7 @@ class RecallPlumbingAdapter {
   }
 
   async postChat(meeting, text) {
+    if (this._isRoomOnly(meeting)) return { posted_at: new Date().toISOString() };
     this._needConfig();
     const botId = this._botId(meeting);
     const cap = meeting.platform === 'google_meet' ? 500 : 4096; // platform chat limits per Recall docs
@@ -561,6 +591,11 @@ class RecallPlumbingAdapter {
   }
 
   async admitGuest(meeting, guestName) {
+    if (this._isRoomOnly(meeting)) {
+      meeting.participants.push({ name: guestName, role: 'guest' });
+      meeting.events.push({ ts: new Date().toISOString(), type: 'participant_joined', name: guestName });
+      return { admitted: true };
+    }
     this._needConfig();
     const present = (meeting.participants || []).some((p) => p.role === 'guest' && String(p.name).toLowerCase() === String(guestName).toLowerCase());
     if (present) return { admitted: true };
@@ -571,7 +606,12 @@ class RecallPlumbingAdapter {
   /* Co-host handover: a Recall bot's on-call name is fixed at join and
    * no API promotes it; the roster is the record (the server treats
    * this hook as cosmetic). Reported honestly, no side effects. */
-  handoverCohost(meeting, _displayName) {
+  handoverCohost(meeting, displayName) {
+    if (this._isRoomOnly(meeting)) {
+      const p = (meeting.participants || []).find((x) => x.role === 'agent');
+      if (p) p.name = displayName;
+      return { status: 'handed_over' };
+    }
     return { status: 'requires_host_action', detail: 'The bot tile keeps the name it joined with; co-host promotion is the host\u2019s in-client tap. Convoco\u2019s roster records the change.' };
   }
 
