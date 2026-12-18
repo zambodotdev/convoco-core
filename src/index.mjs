@@ -213,6 +213,28 @@ function passthroughArmed(env, request) {
   return Boolean(env.STATIC_ORIGIN) || env.BASE_URL === 'https://convoco.tech';
 }
 
+/* Security headers for static-owned responses (deep sweep 2, 2026-12-18):
+ * GitHub Pages serves the site with NO security headers — the payment
+ * page included — while every core-served page carries the full set.
+ * The pass-through stamps them on the way out. The four simple headers
+ * match the core's exactly; the CSP is shaped to the site's real
+ * surface (same-origin assets + inline blocks, Google Fonts, the
+ * PayPal SDK) instead of the core's 'none' policy, which would break
+ * the homepage's inline script and the checkout. */
+const STATIC_SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+  'strict-transport-security': 'max-age=31536000',
+  'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.paypal.com https://www.sandbox.paypal.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://www.paypal.com https://www.sandbox.paypal.com https://api.paypal.com https://api-m.paypal.com; frame-src https://www.paypal.com https://www.sandbox.paypal.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+};
+function stampStaticHeaders(res) {
+  if (!res) return res;
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(STATIC_SECURITY_HEADERS)) headers.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 async function fetchOrigin(env, request) {
   const u = new URL(request.url);
   const target = (env.STATIC_ORIGIN || u.origin) + u.pathname + u.search;
@@ -220,7 +242,7 @@ async function fetchOrigin(env, request) {
   headers.delete('host');
   headers.set('x-convoco-passthrough', '1');
   try {
-    return await fetch(target, { method: request.method, headers, redirect: 'follow' });
+    return stampStaticHeaders(await fetch(target, { method: request.method, headers, redirect: 'follow' }));
   } catch (_) {
     return null; /* origin unreachable: the caller falls back to the core */
   }

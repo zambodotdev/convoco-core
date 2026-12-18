@@ -67,18 +67,23 @@ crons = ["23 * * * *"]
 
 [vars]
 BASE_URL = "https://convoco.tech"
-# Meeting plumbing (production gate, 2026-12-18): the shipped product
-# is the Convoco ROOM — the simulated adapter is the room engine, and
-# the Recall real-call adapter is selected ONLY in the vendor session
-# that also sets RECALL_API_KEY (vendor-plumbing.md §D: flip and key
-# in the same session, fail-closed otherwise). On 2026-12-18 the live
-# Worker answered the self-test plumbing probe ok:false for every
-# platform (grades collapsed to "cannot run", no new meeting could
-# start) — the signature of PLUMBING_ADAPTER=recall reaching the live
-# env WITHOUT the key. This empty var pins the intended state in the
-# deploy source of truth; when the vendor session lands, set it to
-# "recall" HERE, in the same commit that provisions the key.
-PLUMBING_ADAPTER = ""
+# Meeting plumbing (vendor lane, 2026-12-18; see
+# hidden_files/vendor-plumbing.md for the full record):
+#   wrangler secret put RECALL_API_KEY
+#   wrangler secret put PLUMBING_INGEST_SECRET
+#   wrangler secret put DEEPGRAM_API_KEY   (the Worker speak() TTS)
+# The adapter flip and the key land in the SAME session (fail-closed
+# otherwise): PLUMBING_ADAPTER="recall" selects the Recall.ai real-call
+# adapter; RECALL_API_KEY + PLUMBING_INGEST_SECRET are secrets (they
+# persist across deploys; plain vars do not — a redeploy resets plain
+# vars to this toml's set, which is how an earlier dashboard-only flip
+# was lost and then restored from here, deep sweep 2, 2026-12-18).
+# RECALL_REGION is the account's region — the adapter defaults to
+# us-east-1, and probing the wrong region fails the self-test probe
+# (every agent grades "cannot run"), so the region is pinned here.
+PLUMBING_ADAPTER = "recall"
+RECALL_REGION = "us-west-2"
+PLUMBING_TTS_PROVIDER = "deepgram"
 ALLOW_SIMULATE = "0"
 ALLOW_TEST_PAYMENTS = "0"
 PAYPAL_PLAN_ID = "P-5U4875009P1733714NMSHSZY"
