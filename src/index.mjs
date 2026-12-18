@@ -1,17 +1,30 @@
-'use strict';
 /**
- * Convoco core — Cloudflare Worker entry.
+ * Convoco core — Cloudflare Worker entry (ES module).
  *
- * Bridges the Fetch API to the same request handler the Node build runs
- * (worker/src/server.js is a mechanical transform of src/server.js; see
- * worker/README.md). State lives in the shared Store: it hydrates from a
- * KV snapshot on the isolate's first request and writes through on every
- * store.save(). Launch-scale tradeoff, stated plainly: the snapshot is
- * last-writer-wins across isolates; the row-level D1 mapping in
- * DEPLOYMENT.md is the scale step, and store.js remains the only state
- * touchpoint either way.
+ * This file MUST stay a native ES module with `export default`: the
+ * module-worker runtime registers handlers only from the default
+ * export, and wrangler's format heuristic assigns any entry without
+ * ES-module exports to the service-worker format. The previous
+ * CommonJS entry (`module.exports = { fetch }`) satisfied Node's
+ * require() — which is why every local harness leg passed — but
+ * registered nothing on Cloudflare, and the deploy failed with
+ * "No event handlers were registered. This script does nothing.
+ * [code: 10021]". The .mjs extension keeps Node's module detection
+ * unambiguous in this CommonJS package; server.js stays CommonJS
+ * and is consumed through the default-import interop below.
+ *
+ * Bridges the Fetch API to the same request handler the Node build
+ * runs (worker/src/server.js is a mechanical transform of
+ * src/server.js; see worker/README.md). State lives in the shared
+ * Store: it hydrates from a KV snapshot on the isolate's first
+ * request and writes through on every store.save(). Launch-scale
+ * tradeoff, stated plainly: the snapshot is last-writer-wins across
+ * isolates; the row-level D1 mapping in DEPLOYMENT.md is the scale
+ * step, and store.js remains the only state touchpoint either way.
  */
-const { handleRequest, configure, store } = require('./server');
+import serverPkg from './server.js';
+
+const { handleRequest, configure, store } = serverPkg;
 
 let hydrated = null;
 const pendingWrites = [];
@@ -58,7 +71,7 @@ function toRes() {
   };
 }
 
-module.exports = {
+export default {
   async fetch(request, env, ctx) {
     if (!hydrated) hydrated = hydrate(env || {});
     await hydrated;

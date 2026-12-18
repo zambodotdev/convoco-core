@@ -7,7 +7,7 @@ the runtime seams swapped:
 
 | Seam | Node build | Worker build |
 |---|---|---|
-| HTTP | `node:http` createServer | Fetch entry (`src/index.js`) adapting Request/Response to the handler's req/res shape |
+| HTTP | `node:http` createServer | Fetch entry (`src/index.mjs`, native ES module — the module-worker format contract) adapting Request/Response to the handler's req/res shape |
 | Randomness | `node:crypto` randomBytes | WebCrypto `getRandomValues` (synchronous, like the original) |
 | SHA-256 | `node:crypto` createHash | Pure-JS FIPS 180-4 (`src/sha256.js`) — WebCrypto digest is async-only and the receipt hash is computed synchronously |
 | Base64 | `Buffer.from` | `atob` + TextDecoder |

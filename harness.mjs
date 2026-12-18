@@ -1,15 +1,13 @@
 /**
- * Local harness: runs the Worker build (worker/src/index.js) under
+ * Local harness: runs the Worker build (worker/src/index.mjs) under
  * Node's Fetch API with a Map-backed fake KV, behind a plain HTTP
  * listener, so the reference agent client can run against the Worker
  * code path unchanged. This is a test rig, not a deployment.
  * Usage: node worker/harness.mjs [port]
  */
 import http from 'node:http';
-import { createRequire } from 'node:module';
 
-const require = createRequire(import.meta.url);
-const worker = require('./src/index.js');
+const worker = (await import('./src/index.mjs')).default;
 
 const PORT = parseInt(process.argv[2] || '8793', 10);
 const BASE = `http://localhost:${PORT}`;
