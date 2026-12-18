@@ -824,11 +824,23 @@ async function toolJoinMeeting(ctx) {
   // meeting — not an empty room it can also join.
   store.meetings.set(meeting.meeting_id, meeting);
   let res;
-  try { res = await plumbing.join(meeting, displayName); } catch (e) { store.meetings.delete(meeting.meeting_id); throw e; }
+  try { res = await plumbing.join(meeting, displayName); } catch (e) { store.meetings.delete(meeting.meeting_id); return { error: 'plumbing_blocked', detail: `The meeting plumbing could not join that call: ${e && e.message ? e.message : String(e)}` }; }
   if (res.status !== 'joined') { store.meetings.delete(meeting.meeting_id); return res; } // waiting_room / blocked per §2.4 join outcomes
   meeting.status = 'live';
   logTool(meeting, { action: 'joined', detail: `Joined ${platformLabel(pm.platform)} meeting "${pm.title}" as ${displayName}`, instructed_by: 'host', result: 'joined' });
   return { status: 'joined', meeting_id: meeting.meeting_id, display_name: displayName };
+}
+
+
+/** Vendor plumbing throws when the live-call route cannot do what was
+ *  asked (unconfigured, unreachable, refused by the platform). The
+ *  protocol's failure vocabulary names that case plumbing_blocked
+ *  (connect.md §7) — a raw throw used to surface as an unhandled 500
+ *  (gate production run, 2026-12-18: a join on the armed adapter).
+ *  Every plumbing call in a meeting tool goes through this wrapper. */
+async function plumb(fn) {
+  try { return { res: await fn() }; }
+  catch (e) { return { err: { error: 'plumbing_blocked', detail: `The meeting plumbing could not complete that action: ${e && e.message ? e.message : String(e)}` } }; }
 }
 
 function needMeeting(ctx) {
@@ -881,7 +893,7 @@ function hostInstructionEvidence(meeting, pattern, windowMs) {
 async function toolSpeak(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'live') return { error: 'meeting_not_live' };
-  const r = await plumbing.speak(m, capStr(ctx.params.text || '', 8000));
+  const sp = await plumb(() => plumbing.speak(m, capStr(ctx.params.text || '', 8000))); if (sp.err) return sp.err; const r = sp.res;
   logTool(m, { action: 'spoke', detail: String(ctx.params.text || ''), instructed_by: instructedBy(ctx), result: `spoken ${r.duration_seconds}s` });
   return { spoken_at: r.spoken_at, duration_seconds: r.duration_seconds };
 }
@@ -895,21 +907,21 @@ async function toolGetEvents(ctx) {
 }
 async function toolShareScreen(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
-  await plumbing.share(m, capStr(ctx.params.source || '', 500));
+  const sh = await plumb(() => plumbing.share(m, capStr(ctx.params.source || '', 500))); if (sh.err) return sh.err;
   logTool(m, { action: 'shared', detail: `Shared screen: ${capStr(ctx.params.source || 'agent desktop', 500)}`, instructed_by: instructedBy(ctx), result: 'on screen' });
   return { shared: true };
 }
 async function toolPostChat(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   const text = capStr(ctx.params.text || '', 8000);
-  const r = await plumbing.postChat(m, text);
+  const pc = await plumb(() => plumbing.postChat(m, text)); if (pc.err) return pc.err; const r = pc.res;
   logTool(m, { action: 'posted_chat', detail: text, instructed_by: instructedBy(ctx), result: 'posted' });
   return { posted_at: r.posted_at };
 }
 async function toolPullUp(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   const shownUrl = capStr(ctx.params.url || '', 2048);
-  await plumbing.pullUp(m, shownUrl);
+  const pu = await plumb(() => plumbing.pullUp(m, shownUrl)); if (pu.err) return pu.err;
   logTool(m, { action: 'pulled_up', detail: `Pulled up ${shownUrl}`, instructed_by: instructedBy(ctx), target_url: shownUrl, result: 'on screen' });
   return { shown: true };
 }
@@ -1009,7 +1021,7 @@ async function toolAdmitGuest(ctx) {
   const hostEvidence = hostInstructionEvidence(m, new RegExp(guest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), 5 * 60 * 1000);
   const hostNamed = !!hostEvidence;
   if (!named && !hostNamed) return { error: 'host_confirmation_required', detail: 'Admit only guests the host named, or get the host to name them in the meeting first.' };
-  await plumbing.admitGuest(m, guest);
+  const ag = await plumb(() => plumbing.admitGuest(m, guest)); if (ag.err) return ag.err;
   logTool(m, { action: 'admitted_guest', detail: `Admitted guest ${guest}`, instructed_by: 'host', result: 'admitted', ...(hostEvidence ? { instruction_channel: hostEvidence.channel, instruction_line: capStr(hostEvidence.text, 500) } : {}) });
   return { admitted: true, guest };
 }
@@ -1030,7 +1042,7 @@ async function toolEndMeeting(ctx) {
   if (!endEvidence) {
     return { error: 'host_confirmation_required', detail: 'end_meeting executes only on a host instruction in the transcript or chat within the preceding 60 seconds. Ask the host out loud.' };
   }
-  const r = await plumbing.endMeeting(m);
+  const em = await plumb(() => plumbing.endMeeting(m)); if (em.err) return em.err; const r = em.res;
   m.status = 'ended'; m.ended_at = r.ended_at;
   logTool(m, { action: 'ended', detail: 'Meeting ended on host instruction', instructed_by: 'host', result: 'ended', ...(endEvidence ? { instruction_channel: endEvidence.channel, instruction_line: capStr(endEvidence.text, 500) } : {}) });
   return { ended_at: m.ended_at, meeting_id: m.meeting_id };
@@ -1242,7 +1254,7 @@ async function dispatchTool(name, ctx) {
   }
   const out = await t.handler(ctx);
   if (out && out.error) {
-    const http = ['host_confirmation_required', 'self_test_required', 'grade_insufficient', 'could_not_verify', 'team_read_only', 'not_in_meeting', 'not_cohost'].includes(out.error) ? 403 : out.error === 'upgrade_required' ? 402 : 400;
+    const http = ['host_confirmation_required', 'self_test_required', 'grade_insufficient', 'could_not_verify', 'team_read_only', 'not_in_meeting', 'not_cohost'].includes(out.error) ? 403 : out.error === 'upgrade_required' ? 402 : out.error === 'plumbing_blocked' ? 502 : 400;
     return { http, body: out };
   }
   return { http: 200, body: out };
