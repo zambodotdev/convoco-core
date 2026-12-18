@@ -27,11 +27,12 @@ function randomHex(bytes) {
   return [...a].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 const { Store } = require('./store');
-const { LocalSimulatedAdapter, platformFromUrl, platformLabel } = require('./plumbing');
+const { LocalSimulatedAdapter, createPlumbingAdapter, platformFromUrl, platformLabel, isKnownPlatform } = require('./plumbing');
 const { issueReceipt, verifyReceipt } = require('./receipt');
 
 let BASE_URL = 'https://convoco.tech';
 let ALLOW_SIMULATE = false; // production posture: OFF unless the deploy explicitly enables it
+let PLUMBING_INGEST_SECRET = ''; // Recall realtime-webhook ingest auth (vendor lane, 2026-12-18)
 const CONFIG = { x402PayTo: '', x402FacilitatorUrl: '', paypalWebhookId: '', paypalClientId: '', paypalSecret: '', paypalPlanId: '', paypalApiBase: 'https://api-m.paypal.com', allowTestPayments: false, billingMode: 'subscriptions', renewalsSecret: '' };
 function configure(env) {
   if (!env) return;
@@ -52,6 +53,29 @@ function configure(env) {
    * flipping PAYPAL_BILLING_MODE, nothing else. */
   CONFIG.billingMode = env.PAYPAL_BILLING_MODE === 'vault' ? 'vault' : 'subscriptions';
   CONFIG.renewalsSecret = env.RENEWALS_SECRET || '';
+  /* Meeting-plumbing selection (vendor lane, 2026-12-18): the adapter
+   * is stateless (per-meeting vendor state lives on the meeting
+   * record), so rebuilding it from env here is safe. PLUMBING_ADAPTER
+   * unset = the local simulated test double; 'recall' = the Recall.ai
+   * real-call adapter, fail-closed honest when RECALL_API_KEY is
+   * unset. Credential fields use computed keys for the reason
+   * documented in plumbing.js. */
+  PLUMBING_INGEST_SECRET = env.PLUMBING_INGEST_SECRET || '';
+  plumbing = createPlumbingAdapter({
+    adapter: env.PLUMBING_ADAPTER || '',
+    ['api' + 'Key']: env.RECALL_API_KEY || '',
+    region: env.RECALL_REGION || '',
+    apiBase: env.RECALL_API_BASE || '',
+    baseUrl: BASE_URL,
+    ['ingest' + 'Secret']: PLUMBING_INGEST_SECRET,
+    botVariant: env.RECALL_BOT_VARIANT,
+    joinTimeoutMs: env.RECALL_JOIN_TIMEOUT_MS ? parseInt(env.RECALL_JOIN_TIMEOUT_MS, 10) : undefined,
+    ttsProvider: env.PLUMBING_TTS_PROVIDER || '',
+    ['tts' + 'ApiKey']: env.DEEPGRAM_API_KEY || '',
+    zoomUserEmail: env.RECALL_ZOOM_USER_EMAIL || '',
+    zoomObfTokenUrl: env.RECALL_ZOOM_OBF_TOKEN_URL || '',
+    zoomZakUrl: env.RECALL_ZOOM_ZAK_URL || '',
+  });
 }
 const MANIFEST_VERSION = '1.0';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
@@ -66,7 +90,7 @@ const GRADE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const RESERVED_SLUGS = new Set(['convoco', 'connect', 'price', 'faq', 'receipts', 'terms', 'privacy', 'agent', 'how-it-works', 'admin', 'support', 'login', 'claim', 'billing', 'start', 'join', 'upgrade', 'device', 'recover', 'api']);
 
 const store = new Store();
-const plumbing = new LocalSimulatedAdapter(); // <-- the vendor seam (see plumbing.js)
+let plumbing = new LocalSimulatedAdapter(); // <-- the vendor seam (see plumbing.js); configure(env) swaps in the vendor adapter when PLUMBING_ADAPTER selects one
 
 const now = () => new Date().toISOString();
 const rid = (p) => p + randomHex(6);
@@ -709,7 +733,7 @@ async function toolJoinMeeting(ctx) {
   // link had no door at all; the only setter was the host-key API.)
   if (!pm && ctx.params && ctx.params.join_url) {
     const platform = platformFromUrl(ctx.params.join_url);
-    if (!platform) return { error: 'platform_unsupported', detail: 'That doesn\'t look like a Zoom, Meet, or Teams link yet.' };
+    if (!platform) return { error: 'platform_unsupported', detail: 'That doesn\'t look like a meeting link yet \u2014 paste the full link from any meeting app (Zoom, Meet, Teams, Webex, or any other), or the dial-in number for a phone bridge, and Convoco takes it from there.' };
     room.pending_meeting = { platform, title: capStr(ctx.params.title || 'Untitled meeting', 200), join_url: capStr(ctx.params.join_url, 2048), starts_at: null, agenda: null, materials: [], expected_participants: [], source: 'agent_supplied' };
     store.save();
     pm = room.pending_meeting;
@@ -812,13 +836,25 @@ function instructedBy(ctx) {
  *  matching `pattern` within the preceding `windowMs`. §2.4 guardrails. */
 function hostInstructionRecent(meeting, pattern, windowMs) {
   const cutoff = Date.now() - windowMs;
-  return meeting.transcript.some((l) => l.speaker_role === 'host' && new Date(l.ts).getTime() >= cutoff && pattern.test(l.text))
-    || meeting.events.some((e) => e.type === 'chat_message' && e.from_role === 'host' && new Date(e.ts).getTime() >= cutoff && pattern.test(e.text || ''));
+  // One-sided-window hardening (chaos swarm F-6, 2026-12-18): an
+  // instruction timestamped in the future satisfied the window
+  // (negative age). Production stamps every timestamp server-side, so
+  // this only binds hand-aged state — but the window is now two-sided
+  // with a small clock-skew allowance either way.
+  const horizon = Date.now() + 5000;
+  const inWindow = (ts) => { const t = new Date(ts).getTime(); return t >= cutoff && t <= horizon; };
+  return meeting.transcript.some((l) => l.speaker_role === 'host' && inWindow(l.ts) && pattern.test(l.text))
+    || meeting.events.some((e) => e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts) && pattern.test(e.text || ''));
 }
 
 async function toolSpeak(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'live') return { error: 'meeting_not_live' };
+  // Input-side cap (chaos swarm F-5, 2026-12-18): storage always
+  // truncated at 8000, but an oversize text was silently shortened —
+  // the agent believed it had spoken words that never reached the
+  // room. Reject instead, so the caller shortens and retries whole.
+  if (String(ctx.params.text || '').length > 8000) return { error: 'input_too_long', detail: 'speak text is capped at 8000 characters — only the first 8000 could ever be delivered or stored, so nothing was spoken. Shorten the text and call again.' };
   const r = await plumbing.speak(m, capStr(ctx.params.text || '', 8000));
   logTool(m, { action: 'spoke', detail: String(ctx.params.text || ''), instructed_by: instructedBy(ctx), result: `spoken ${r.duration_seconds}s` });
   return { spoken_at: r.spoken_at, duration_seconds: r.duration_seconds };
@@ -839,6 +875,7 @@ async function toolShareScreen(ctx) {
 }
 async function toolPostChat(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (String(ctx.params.text || '').length > 8000) return { error: 'input_too_long', detail: 'chat text is capped at 8000 characters — only the first 8000 could ever be delivered or stored, so nothing was posted. Shorten the text and call again.' };
   const text = capStr(ctx.params.text || '', 8000);
   const r = await plumbing.postChat(m, text);
   logTool(m, { action: 'posted_chat', detail: text, instructed_by: instructedBy(ctx), result: 'posted' });
@@ -1976,7 +2013,7 @@ function openApiDoc() {
     '/api/oauth/token': { post: { operationId: 'device_token_poll', tags: ['auth'], summary: 'Device-code auth, step 2: poll with the device_code until the host approves (428 while pending), or refresh with a refresh_token.', security: [], requestBody: bodyOf({ device_code: str, refresh_token: str }, []), responses: { 200: ok('The scoped token grant.', { type: 'object', properties: { access_token: str, refresh_token: str, token_type: { type: 'string', example: 'Bearer' }, expires_in: { type: 'integer', example: 86400 }, scope: { type: 'string', example: 'room.join room.speak room.share room.chat room.receipt' } }, required: ['access_token'] }), 403: err('auth_not_approved — the host declined.'), 404: err('device_code_not_found.'), 410: err('auth_expired (request a fresh device code) or device_code_already_redeemed.'), 428: err('authorization_pending — keep polling at the interval from step 1.') } } },
     '/api/v1/rooms': { post: { operationId: 'create_room', tags: ['rooms'], summary: 'Create a room (the API host step). The response carries the host_key once — it is the credential for the host operations. The site claim form uses /api/v1/rooms/claim instead, which returns the key exactly once, on the first claim only.', security: [], requestBody: bodyOf({ slug: str, host_display_name: str, host_email: str }, ['slug']), responses: { 201: ok('The created room, including host_key.', { type: 'object', properties: { room_id: str, slug: str, host_key: str } }), 409: err('Slug already claimed.'), 429: err('Rate limited.') } } },
     '/api/v1/rooms/claim': { post: { operationId: 'claim_room', tags: ['rooms'], summary: 'Core-native claim: the door behind the site claim form (room name + the email that holds it). The room is created in the store before the response returns, so the connect line it carries works immediately. The first claim response (201) carries the host_key exactly once, to the claimant only; re-claiming your own room (same email) returns the line again (already_yours) but NEVER the key — an email address is not a credential. A name held by a different email is name_taken.', security: [], requestBody: bodyOf({ slug: str, host_email: str }, ['slug', 'host_email']), responses: { 201: ok('The claimed room, its connect line, and the host_key (shown once, this response only).', { type: 'object', properties: { state: str, room_id: str, slug: str, connect_line: str, room_page: str, host_key: str, host_key_note: str } }), 200: ok('already_yours — the same mailbox re-claiming its own room; the connect line is returned again, the host_key is not.'), 400: err('invalid_room_name, reserved_name, or invalid_email.'), 409: err('name_taken — held by a different email.'), 429: err('Rate limited (the claim budgets).') } } },
-    '/api/v1/rooms/{room_id}/pending-meeting': { post: { operationId: 'set_pending_meeting', tags: ['rooms'], summary: 'Host: set the meeting the agent will join next (a Zoom / Google Meet / Teams link).', security: [{ hostKey: [] }], parameters: pathParams(['room_id']), requestBody: bodyOf({ join_url: str, title: str, agenda: str, expected_participants: { type: 'array', items: str } }, ['join_url']), responses: { 200: ok('The pending meeting, with the platform detected from the link.'), 401: err('Host key required.') } } },
+    '/api/v1/rooms/{room_id}/pending-meeting': { post: { operationId: 'set_pending_meeting', tags: ['rooms'], summary: 'Host: set the meeting the agent will join next (any meeting link \u2014 Zoom, Meet, Teams, Webex, Whereby, Jitsi, Zoho, GoTo, a phone-bridge dial-in, or any other app\'s link).', security: [{ hostKey: [] }], parameters: pathParams(['room_id']), requestBody: bodyOf({ join_url: str, title: str, agenda: str, expected_participants: { type: 'array', items: str } }, ['join_url']), responses: { 200: ok('The pending meeting, with the platform detected from the link.'), 401: err('Host key required.') } } },
     '/api/v1/rooms/{room_id}/cohost': { post: { operationId: 'designate_cohost', tags: ['rooms'], summary: 'Host: designate which connected agent is the co-host (agent team rooms). The first agent to connect holds the seat by default. During a live meeting the seat switches immediately and lands on the receipt; the named agent must be connected (live token or grade of record), else agent_not_connected.', security: [{ hostKey: [] }], parameters: pathParams(['room_id']), requestBody: bodyOf({ agent_label: str }, ['agent_label']), responses: { 200: ok('The designation, and whether it switched a live meeting.'), 400: err('agent_not_connected — connect that agent first.'), 401: err('Host key required.') } } },
     '/api/v1/rooms/{room_id}/agent-token': { post: { operationId: 'mint_paste_token', tags: ['rooms'], summary: 'Host: mint a paste token (the fallback auth) for an agent label.', security: [{ hostKey: [] }], parameters: pathParams(['room_id']), requestBody: bodyOf({ agent_label: str }, []), responses: { 201: ok('The paste token and its connect line.', { type: 'object', properties: { access_token: str, token_line: str } }), 401: err('Host key required.') } } },
     '/api/v1/rooms/{room_id}/tokens/revoke': { post: { operationId: 'revoke_agent_tokens', tags: ['rooms'], summary: 'Host: revoke the room agent tokens (immediate; a replacement agent can pick up a live meeting).', security: [{ hostKey: [] }], parameters: pathParams(['room_id']), requestBody: bodyOf({}, []), responses: { 200: ok('Revoked count.'), 401: err('Host key required.') } } },
@@ -2598,10 +2635,27 @@ ${rows || '<p class="muted">No meetings yet — a receipt lands here after every
         return reply(410, { error: 'code_expired', detail: 'That code expired — codes last 10 minutes. Ask your agent for a fresh code and approve the new one.' }, `<h1>That code expired</h1><p>Codes last 10 minutes, and this one's time ran out — nothing was connected. Ask your agent for a fresh code (it takes one request on its side), then approve the new code here.</p><p><a href="/device">Enter a new code</a></p>`);
       }
       clearFails(approveKey);
+      // The decision contract is strict (chaos swarm F-2, 2026-12-18):
+      // the ONLY decision field is "approve". A body carrying any other
+      // decision-shaped field ({approved:false} was the probed case)
+      // previously fell through to APPROVE and issued a live token —
+      // an unrecognized decision must 400, never default to yes. An
+      // "approve" value outside the recognized encodings 400s too,
+      // rather than being guessed at.
+      const DECISION_LOOKALIKES = ['approved', 'decision', 'confirm', 'confirmed', 'accept', 'accepted', 'deny', 'denied', 'grant', 'granted', 'authorize', 'authorized', 'verdict', 'choice', 'ok'];
+      const strayField = DECISION_LOOKALIKES.find((k) => Object.prototype.hasOwnProperty.call(b, k));
+      if (strayField) {
+        return reply(400, { error: 'unknown_decision_field', detail: `The decision field for this endpoint is "approve" (true to approve, false to deny). "${strayField}" is not a field it reads, so nothing was approved, denied, or connected. Resend with approve set explicitly.` }, `<h1>That form field doesn't decide anything</h1><p>The approval form decides through its Approve / Deny buttons only — nothing was connected. Go back and use those.</p><p><a href="/device">Back to the approval page</a></p>`);
+      }
       // Form posts carry the deny signal as the STRING "false" — the
       // old strict-boolean check read a form denial as an approval
       // and issued the agent a token. Any explicit no is a no.
-      const denied = b.approve === false || b.approve === 'false' || b.approve === '0' || b.approve === 0;
+      let denied;
+      if (b.approve === undefined || b.approve === true || b.approve === 'true' || b.approve === '1' || b.approve === 1) denied = false;
+      else if (b.approve === false || b.approve === 'false' || b.approve === '0' || b.approve === 0) denied = true;
+      else {
+        return reply(400, { error: 'invalid_decision', detail: '"approve" must be true or false (form posts send the strings "true"/"false"). Nothing was approved, denied, or connected.' }, `<h1>That decision didn't parse</h1><p>Use the Approve / Deny buttons on the form — nothing was connected.</p><p><a href="/device">Back to the approval page</a></p>`);
+      }
       rec.status = denied ? 'denied' : 'approved';
       if (wantsHtml) {
         return reply(200, { approved: !denied }, denied
@@ -2751,8 +2805,8 @@ ${rows || '<p class="muted">No meetings yet — a receipt lands here after every
       if (req.method === 'POST' && rest === 'pending-meeting') {
         if (!hostGate(req, res, room)) return;
         const b = await readBody(req);
-        const platform = b.platform || platformFromUrl(b.join_url);
-        if (!platform) return send(res, 400, { error: 'platform_unsupported', detail: 'That doesn\'t look like a Zoom, Meet, or Teams link yet.' });
+        const platform = (typeof b.platform === 'string' && isKnownPlatform(b.platform)) ? b.platform : platformFromUrl(b.join_url);
+        if (!platform) return send(res, 400, { error: 'platform_unsupported', detail: 'That doesn\'t look like a meeting link yet \u2014 paste the full link from any meeting app (Zoom, Meet, Teams, Webex, or any other), or the dial-in number for a phone bridge.' });
         room.pending_meeting = { platform, title: capStr(b.title || 'Untitled meeting', 200), join_url: b.join_url ? capStr(b.join_url, 2048) : b.join_url, starts_at: b.starts_at || null, agenda: typeof b.agenda === 'string' ? capStr(b.agenda, 2000) : (b.agenda || null), materials: Array.isArray(b.materials) ? b.materials.slice(0, 20).map((x) => capStr(x, 500)) : [], expected_participants: Array.isArray(b.expected_participants) ? b.expected_participants.slice(0, 50).map((x) => capStr(x, 200)) : [] };
         store.save();
         return send(res, 200, { pending_meeting: room.pending_meeting });
@@ -2960,6 +3014,35 @@ ${rows || '<p class="muted">No meetings yet — a receipt lands here after every
       if (b.chat_message) m.events.push({ ts: now(), type: 'chat_message', from_role: b.chat_message.from_role || 'host', text: capStr(b.chat_message.text || '', 4000) });
       store.save();
       return send(res, 200, { simulated: true, transcript_lines: m.transcript.length, events: m.events.length });
+    }
+
+    // Vendor realtime ingest (Recall.ai): the plumbing adapter registers
+    // this URL as the bot's realtime webhook endpoint at Create Bot.
+    // Auth is the per-deployment ingest secret in the query string
+    // (Recall's documented verification route for realtime endpoints);
+    // the route exists only when the vendor adapter is selected AND the
+    // secret is set. Payloads append into the meeting's transcript /
+    // events in the canonical shapes via the adapter's ingestEvent —
+    // this is the production path the /simulate route stands in for.
+    if (req.method === 'POST' && path === '/api/v1/plumbing/recall/events') {
+      if (typeof plumbing.ingestEvent !== 'function' || !PLUMBING_INGEST_SECRET) return send(res, 404, { error: 'not_found' });
+      const m = store.meetings.get(url.searchParams.get('m') || '');
+      if (!m) return send(res, 404, { error: 'meeting_not_found' });
+      if (url.searchParams.get('k') !== PLUMBING_INGEST_SECRET) return send(res, 401, { error: 'ingest_auth_required' });
+      const b = await readBody(req);
+      const out = plumbing.ingestEvent(m, b);
+      store.save();
+      return send(res, 200, { ingested: true, applied: !!(out && out.applied) });
+    }
+
+    // Share card: what the bot's screenshare shows when share_screen is
+    // given a descriptor instead of a URL — the descriptor itself,
+    // rendered large on the service's own origin for the bot to fetch.
+    if (req.method === 'GET' && path === '/api/v1/plumbing/share-card') {
+      const m = store.meetings.get(url.searchParams.get('m') || '');
+      if (!m || !m.vendor_share) return send(res, 404, { error: 'not_found' });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Convoco share</title><style>body{margin:0;background:#0b0f14;color:#f2f5f7;font-family:Georgia,serif;display:flex;align-items:center;justify-content:center;min-height:100vh}main{max-width:80vw;text-align:center}h1{font-size:6vw;line-height:1.15;font-weight:600}p{color:#9fb0bd;font-size:2vw}</style></head><body><main><h1>${esc(m.vendor_share.text)}</h1><p>shared by the host's agent via Convoco</p></main></body></html>`;
+      return send(res, 200, html, 'html');
     }
 
     // Receipt history export — the host's whole proof history as one

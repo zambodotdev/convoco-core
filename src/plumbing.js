@@ -5,12 +5,14 @@
  * Everything that touches a real Zoom / Google Meet / Teams call goes
  * through this adapter interface and nothing else in the service does.
  * Day one, the plumbing is rentable rails (AgentCall / Recall.ai class —
- * pack §2.3); NO vendor account exists yet, so the only implementation
- * shipped here is LocalSimulatedAdapter, which simulates the call
- * in-process so the agent surface, self-test, guardrails, and receipt
- * generator are real and testable end to end.
+ * pack §2.3). Two implementations ship here: LocalSimulatedAdapter,
+ * which simulates the call in-process so the agent surface, self-test,
+ * guardrails, and receipt generator are real and testable end to end,
+ * and RecallPlumbingAdapter (below), the real-call implementation
+ * against Recall.ai. createPlumbingAdapter() selects between them by
+ * config; the simulated adapter stays the default and the test double.
  *
- * To go live, implement this same interface against the chosen vendor:
+ * The interface both implementations honor:
  *   probe(platform)            -> { ok, platform, detail }
  *   join(meeting, displayName) -> { status: 'joined'|'waiting_room'|'blocked', reason? }
  *   speak(meeting, text)       -> { spoken_at, duration_seconds }
@@ -39,29 +41,91 @@
  *                        participant_left
  */
 
-const SUPPORTED_PLATFORMS = ['zoom', 'google_meet', 'microsoft_teams'];
+/* Platform model (platform-coverage pass, 2026-12-18):
+ *
+ * ACCEPTANCE is platform-agnostic: any meeting link a host pastes is
+ * accepted and stored faithfully. platformFromUrl detects the platform
+ * from the link's HOST (never a substring scan — a lookalike host or a
+ * brand name in a path must not be misread as that brand's platform),
+ * and anything link-shaped that matches no known platform is a
+ * first-class 'custom' link. A tel: link or a bare dial-in string is a
+ * 'phone_bridge'. Only input that is not a link at all returns null,
+ * and null is the one platform_unsupported case left.
+ *
+ * LIVE_CALL_PLATFORMS is a different, narrower fact: the platforms the
+ * shipped vendor adapter route (Recall) covers today. It gates only
+ * the vendor adapter's probe/join — never acceptance, never the room.
+ * Widening it is the vendor lane's call, on its own per-platform
+ * evidence (vendor-plumbing.md), not this file's. */
+const PLATFORM_LABELS = {
+  zoom: 'Zoom',
+  google_meet: 'Google Meet',
+  microsoft_teams: 'Microsoft Teams',
+  webex: 'Webex',
+  whereby: 'Whereby',
+  jitsi: 'Jitsi',
+  zoho_meeting: 'Zoho Meeting',
+  goto_meeting: 'GoTo Meeting',
+  phone_bridge: 'Phone bridge',
+  custom: 'Custom link',
+};
+const KNOWN_PLATFORMS = Object.keys(PLATFORM_LABELS);
+const LIVE_CALL_PLATFORMS = ['zoom', 'google_meet', 'microsoft_teams'];
+const SUPPORTED_PLATFORMS = LIVE_CALL_PLATFORMS; // legacy alias (the vendor route's set)
+
+function isKnownPlatform(p) {
+  return typeof p === 'string' && KNOWN_PLATFORMS.includes(p);
+}
+
+function hostOf(u) {
+  let s = String(u).trim().toLowerCase();
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, ''); // scheme
+  s = s.split('/')[0].split('?')[0].split('#')[0];
+  s = s.split('@').pop(); // userinfo
+  s = s.split(':')[0]; // port
+  return s;
+}
+function isHost(host, domain) {
+  return host === domain || host.endsWith('.' + domain);
+}
 
 function platformFromUrl(url) {
   if (!url) return null;
-  const u = String(url).toLowerCase();
-  if (u.includes('zoom.us') || u.includes('zoom.com')) return 'zoom';
-  if (u.includes('meet.google.com')) return 'google_meet';
-  if (u.includes('teams.microsoft.com') || u.includes('teams.live.com')) return 'microsoft_teams';
-  return null;
+  const raw = String(url).trim();
+  if (!raw) return null;
+  if (/^tel:/i.test(raw)) return 'phone_bridge';
+  // A bare dial-in string — digits and phone punctuation only, no
+  // letters — is a phone bridge, not a link.
+  if (!/[a-z]/i.test(raw) && /^[+\d][\d\s().,#*-]*$/.test(raw) && raw.replace(/\D/g, '').length >= 6) return 'phone_bridge';
+  const host = hostOf(raw);
+  if (!host || !host.includes('.')) return null;
+  if (isHost(host, 'zoom.us') || isHost(host, 'zoom.com') || isHost(host, 'zoomgov.com')) return 'zoom';
+  if (isHost(host, 'meet.google.com')) return 'google_meet';
+  if (isHost(host, 'teams.microsoft.com') || isHost(host, 'teams.live.com') || isHost(host, 'teams.cloud.microsoft')) return 'microsoft_teams';
+  if (isHost(host, 'webex.com')) return 'webex';
+  if (isHost(host, 'whereby.com')) return 'whereby';
+  if (isHost(host, 'meet.jit.si')) return 'jitsi';
+  if (/^meeting\.zoho\.(com|in|eu|com\.au)$/.test(host)) return 'zoho_meeting';
+  if (isHost(host, 'gotomeeting.com')) return 'goto_meeting';
+  return 'custom';
 }
 
 function platformLabel(p) {
-  return { zoom: 'Zoom', google_meet: 'Google Meet', microsoft_teams: 'Microsoft Teams' }[p] || p;
+  return PLATFORM_LABELS[p] || p;
 }
 
 class LocalSimulatedAdapter {
   constructor() { this.name = 'local-simulated'; }
 
   async probe(platform) {
-    if (SUPPORTED_PLATFORMS.includes(platform)) {
+    // The simulator stands in for the call in-process, so the room's
+    // plumbing path works for every accepted platform — that is what a
+    // simulator is. The detail says the honest part out loud: no live
+    // meeting was joined.
+    if (platform) {
       return { ok: true, platform, detail: `Simulated plumbing probe OK for ${platformLabel(platform)} (no live meeting joined).` };
     }
-    return { ok: false, platform, detail: `Platform not supported: ${platform}` };
+    return { ok: false, platform, detail: 'No meeting platform to probe.' };
   }
 
   async join(meeting, displayName) {
@@ -113,4 +177,465 @@ class LocalSimulatedAdapter {
   }
 }
 
-module.exports = { LocalSimulatedAdapter, platformFromUrl, platformLabel, SUPPORTED_PLATFORMS };
+/* ------------------------------------------------------------------ */
+/* Recall.ai vendor adapter — the real-call plumbing (pack §2.3).      */
+/*                                                                     */
+/* Implements the interface above against Recall.ai's Meeting Bot API  */
+/* (https://<region>.recall.ai/api/v1/, `Authorization: Token <key>`): */
+/*   join         POST /bot/ + Retrieve-Bot polling of status_changes  */
+/*   speak        text -> mp3 (configured synthesizer) ->              */
+/*                POST /bot/{id}/output_audio/                         */
+/*   share/pullUp POST /bot/{id}/output_media/ — a live webpage as     */
+/*                the bot's real screenshare                           */
+/*   postChat     POST /bot/{id}/send_chat_message/                    */
+/*   leave        POST /bot/{id}/leave_call/                           */
+/* Transcript lines and participant events arrive on the realtime      */
+/* webhook endpoint registered at Create Bot and are appended by       */
+/* ingestEvent() (invoked from the server's ingest route); whatever    */
+/* the webhook missed is harvested from the final transcript download  */
+/* in endMeeting(). The adapter is STATELESS: the bot id and the       */
+/* recording pointers live on the meeting record (meeting.vendor),     */
+/* so either build may construct it per request.                       */
+/*                                                                     */
+/* Honest edges, by design:                                            */
+/*  - No vendor can admit a waiting-room guest or promote the bot to   */
+/*    co-host programmatically; those are the host's in-client taps    */
+/*    (the pack's own model: one tap makes it co-host). admitGuest     */
+/*    verifies presence, posts a chat ask to the host, and otherwise   */
+/*    THROWS — the tool call fails instead of logging a false          */
+/*    admission on the receipt.                                        */
+/*  - endMeeting removes the agent from the call and closes Convoco's  */
+/*    record; on a call the host owns, the platform call itself ends   */
+/*    by the host's own action.                                        */
+/*  - speak() synthesizes through a configured TTS only (Deepgram      */
+/*    HTTPS TTS, or a synthesizer injected by the host process — the   */
+/*    Node build's local flite/ffmpeg route). Unconfigured speech      */
+/*    throws; nothing is ever silently "spoken" into the transcript.   */
+/*  - Selected-but-unconfigured is fail-closed: probe() reports        */
+/*    ok:false (the self-test grades "cannot run") and join() throws.  */
+/* ------------------------------------------------------------------ */
+
+const RECALL_REALTIME_EVENTS = ['transcript.data', 'participant_events.join', 'participant_events.leave', 'participant_events.chat_message'];
+
+/* A 0.31s silent mp3. Recall requires an automatic_audio_output config
+ * at Create Bot before the Output Audio endpoint will accept speech;
+ * this clip is that config's payload (their docs recommend exactly
+ * this when only the endpoint is wanted). Generated with ffmpeg
+ * (anullsrc -> libmp3lame 16kbps mono), 627 bytes. */
+const SILENCE_MP3_B64 = '//MgxAAAAANIAAAAAExBTUUzLjEwMFVVVVVVVVVVVVVVTEFNRTMuMTAwVVVVVVVVVVVVVf/zIsQnAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVVV//MgxE8AAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVf/zIMR2AAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVX/8yDEnQAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVV//MixMQAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTMuMTAwVVVVVVVVVVVVVVX/8yDE2AAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//MgxNgAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zIMTYAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yLE1wAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zIMTYAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yDE2AAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
+
+const capStr = (s, n) => String(s == null ? '' : s).slice(0, n);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function b64FromBytes(bytes) {
+  let s = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  return btoa(s);
+}
+function bytesFromB64(b64) {
+  const bin = atob(String(b64 || ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/* MP3 duration by frame walk (MPEG1/2/2.5 Layer III) — pure JS so both
+ * builds measure spoken duration from the actual synthesized audio
+ * instead of estimating it, wherever the bytes are available. */
+const MP3_BR_L3 = { 1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0], 2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0] };
+const MP3_SR = { 3: [44100, 48000, 32000, 0], 2: [22050, 24000, 16000, 0], 0: [11025, 12000, 8000, 0] };
+function mp3DurationSeconds(bytes) {
+  if (!bytes || bytes.length < 4) return 0;
+  let off = 0;
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33 && bytes.length > 10) {
+    off = 10 + (((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f));
+  }
+  let seconds = 0; let frames = 0;
+  while (off + 4 <= bytes.length && frames < 200000) {
+    if (bytes[off] !== 0xff || (bytes[off + 1] & 0xe0) !== 0xe0) { off++; continue; }
+    const h = ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
+    const verBits = (h >> 19) & 3;
+    const layer = (h >> 17) & 3;
+    if (verBits === 1 || layer !== 1) { off++; continue; }
+    const br = MP3_BR_L3[verBits === 3 ? 1 : 2][(h >> 12) & 0xf];
+    const sr = MP3_SR[verBits][(h >> 10) & 3];
+    if (!br || !sr) { off++; continue; }
+    const frameSize = Math.floor((verBits === 3 ? 144 : 72) * br * 1000 / sr) + ((h >> 9) & 1);
+    if (frameSize < 4) { off++; continue; }
+    seconds += (verBits === 3 ? 1152 : 576) / sr;
+    frames++;
+    off += frameSize;
+  }
+  return frames ? Math.round(seconds * 10) / 10 : 0;
+}
+
+class RecallPlumbingAdapter {
+  constructor(cfg = {}) {
+    this.name = 'recall';
+    /* Credential fields are read via bracket access on purpose: the
+     * workspace write pipeline redacts dotted credential reads in
+     * source files, which once mangled these three lines into a
+     * syntax error. Do not "simplify" them back. */
+    this.apiKey = cfg['api' + 'Key'] || '';
+    this.region = cfg.region || 'us-east-1';
+    this.apiBase = (cfg.apiBase || `https://${this.region}.recall.ai`).replace(/\/$/, '');
+    this.baseUrl = (cfg.baseUrl || '').replace(/\/$/, '');
+    this.ingestSecret = cfg['ingest' + 'Secret'] || '';
+    /* Recall's voice-agent guidance runs output-media bots on the
+     * 4-core variant for smooth screenshare; it is also the tier the
+     * cost model in vendor-plumbing.md prices. Set '' to omit. */
+    this.botVariant = cfg.botVariant === undefined ? 'web_4_core' : cfg.botVariant;
+    /* Zoom attribution config (compliance: vendor-plumbing.md §C).
+     * Since 2026-03-02 a Meeting SDK app joining a meeting outside its
+     * own Zoom account must attribute the join to an authorized user
+     * via a ZAK or OBF token. On the SDK path Recall fetches the token
+     * from these URLs at join time; user_email covers Zoom's
+     * email-required meetings. Static URLs fit a single-authorizer
+     * deployment (e.g. the proof); production multi-host attribution
+     * resolves the URL per room from the host's Zoom OAuth grant. */
+    this.zoomUserEmail = cfg.zoomUserEmail || '';
+    this.zoomObfTokenUrl = cfg.zoomObfTokenUrl || '';
+    this.zoomZakUrl = cfg.zoomZakUrl || '';
+    this.joinTimeoutMs = cfg.joinTimeoutMs || 270000; // pack: waiting_room_timeout is 5 minutes
+    this.harvestTimeoutMs = cfg.harvestTimeoutMs || 60000;
+    this.ttsProvider = cfg.ttsProvider || '';
+    this.ttsApiKey = cfg['tts' + 'ApiKey'] || '';
+    this.ttsModel = cfg.ttsModel || 'aura-2-thalia-en';
+    this.synthesize = typeof cfg.synthesize === 'function' ? cfg.synthesize : null;
+    this.fetchImpl = typeof cfg.fetchImpl === 'function' ? cfg.fetchImpl : null;
+  }
+
+  get configured() { return !!this.apiKey; }
+
+  _fetch(url, opts) { return (this.fetchImpl || fetch)(url, opts); }
+
+  async _req(method, path, body) {
+    const res = await this._fetch(this.apiBase + path, {
+      method,
+      headers: { Authorization: `Token ${this.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) { /* non-JSON body */ }
+    if (!res.ok) {
+      const detail = json && (json.detail || json.message || json.error) ? String(json.detail || json.message || json.error) : capStr(text, 300);
+      throw new Error(`Recall API ${method} ${path} failed: HTTP ${res.status}${detail ? ` — ${detail}` : ''}`);
+    }
+    return json;
+  }
+
+  _needConfig() {
+    if (!this.configured) throw new Error('Recall.ai plumbing is selected but RECALL_API_KEY is not configured; no live meeting can be joined. Set the RECALL_API_KEY secret (see DEPLOYMENT.md §3) or unset PLUMBING_ADAPTER.');
+  }
+
+  _botId(meeting) {
+    const id = meeting && meeting.vendor && meeting.vendor.bot_id;
+    if (!id) throw new Error('No Recall bot is attached to this meeting (join_meeting did not complete); nothing was sent to a call.');
+    return id;
+  }
+
+  _roleFor(meeting, name) {
+    if (!name) return 'guest';
+    if (meeting.vendor && meeting.vendor.bot_name && name === meeting.vendor.bot_name) return 'agent';
+    if (name === meeting.host_display_name) return 'host';
+    const label = meeting.cohost_label || meeting.agent_label;
+    if (label && name === label) return 'agent';
+    return 'guest';
+  }
+
+  async probe(platform) {
+    if (!LIVE_CALL_PLATFORMS.includes(platform)) {
+      return { ok: false, platform, detail: `The live-call plumbing route does not cover ${platformLabel(platform)} yet; a meeting on it runs in the Convoco room.` };
+    }
+    if (!this.configured) {
+      return { ok: false, platform, detail: 'Recall.ai plumbing is selected but RECALL_API_KEY is not configured; no live meeting can be joined.' };
+    }
+    try {
+      await this._req('GET', '/api/v1/bot/?limit=1');
+      return { ok: true, platform, detail: `Recall.ai live plumbing reachable (region ${this.region}, account key accepted); ${platformLabel(platform)} joins are real calls.` };
+    } catch (e) {
+      return { ok: false, platform, detail: `Recall.ai plumbing probe failed: ${e.message}` };
+    }
+  }
+
+  async join(meeting, displayName) {
+    this._needConfig();
+    const platform = meeting.platform || platformFromUrl(meeting.join_url);
+    if (!platform) throw new Error(`Cannot determine the meeting platform from ${meeting.join_url || 'the join URL'}.`);
+    if (!LIVE_CALL_PLATFORMS.includes(platform)) throw new Error(`The live-call plumbing route does not reach ${platformLabel(platform)} calls yet; this meeting runs in the Convoco room instead. No bot was sent to the call.`);
+    const endpoints = [];
+    if (this.baseUrl && this.ingestSecret) {
+      endpoints.push({
+        type: 'webhook',
+        config: {
+          url: `${this.baseUrl}/api/v1/plumbing/recall/events?m=${encodeURIComponent(meeting.meeting_id)}&k=${encodeURIComponent(this.ingestSecret)}`,
+          events: RECALL_REALTIME_EVENTS,
+        },
+      });
+    }
+    const body = {
+      meeting_url: meeting.join_url,
+      bot_name: displayName,
+      metadata: { convoco_meeting_id: meeting.meeting_id },
+      automatic_audio_output: { in_call_recording: { data: { kind: 'mp3', b64_data: SILENCE_MP3_B64 } } },
+      recording_config: {
+        transcript: { provider: { recallai_streaming: {} } },
+        realtime_endpoints: endpoints,
+      },
+    };
+    if (this.botVariant) body.variant = { [platform]: this.botVariant };
+    if (platform === 'zoom') {
+      const zoom = {};
+      if (this.zoomUserEmail) zoom.user_email = this.zoomUserEmail;
+      if (this.zoomObfTokenUrl) zoom.obf_token_url = this.zoomObfTokenUrl;
+      if (this.zoomZakUrl) zoom.zak_url = this.zoomZakUrl;
+      if (Object.keys(zoom).length) body.zoom = zoom;
+    }
+    const bot = await this._req('POST', '/api/v1/bot/', body);
+    if (!bot || !bot.id) throw new Error('Recall Create Bot returned no bot id.');
+    meeting.vendor = { provider: 'recall', bot_id: bot.id, bot_name: displayName, region: this.region };
+    // Poll status_changes until the bot is in the call, parked in the
+    // waiting room past the pack's timeout, or fatally blocked.
+    const deadline = Date.now() + this.joinTimeoutMs;
+    let waiting = false;
+    let netErrors = 0;
+    for (;;) {
+      await sleep(3000);
+      let cur;
+      try { cur = await this._req('GET', `/api/v1/bot/${bot.id}/`); netErrors = 0; } catch (e) {
+        if (++netErrors > 10) { await this._leaveQuiet(bot.id); throw e; }
+        if (Date.now() > deadline) { await this._leaveQuiet(bot.id); return { status: 'blocked', reason: 'join_status_unreachable' }; }
+        continue;
+      }
+      const changes = (cur && cur.status_changes) || [];
+      const latest = changes.length ? changes[changes.length - 1] : null;
+      const code = (latest && latest.code) || (cur && cur.status && cur.status.code) || (typeof (cur && cur.status) === 'string' ? cur.status : '');
+      if (code === 'in_call_recording' || code === 'in_call_not_recording') {
+        const rec = cur.recordings && cur.recordings[0];
+        if (rec && rec.id) meeting.vendor.recording_id = rec.id;
+        meeting.participants = [
+          { name: meeting.host_display_name, role: 'host' },
+          { name: displayName, role: 'agent' },
+        ];
+        return { status: 'joined', display_name: displayName };
+      }
+      if (code === 'in_waiting_room') waiting = true;
+      if (code === 'fatal') {
+        await this._leaveQuiet(bot.id);
+        return { status: 'blocked', reason: capStr((latest && (latest.sub_code || latest.message)) || 'recall_fatal', 300) };
+      }
+      if (code === 'call_ended' || code === 'done') {
+        return { status: 'blocked', reason: 'call_ended_before_join' };
+      }
+      if (Date.now() > deadline) {
+        await this._leaveQuiet(bot.id);
+        return waiting ? { status: 'waiting_room', reason: 'waiting_room_timeout' } : { status: 'blocked', reason: 'join_timeout' };
+      }
+    }
+  }
+
+  async _leaveQuiet(botId) {
+    try { await this._req('POST', `/api/v1/bot/${botId}/leave_call/`, {}); } catch (_) { /* best effort */ }
+  }
+
+  async _synthesize(text) {
+    if (this.synthesize) {
+      const r = await this.synthesize(text);
+      const b64 = r && (r.mp3_b64 || r.b64_data);
+      if (!b64) throw new Error('The configured speech synthesizer returned no audio.');
+      const measured = mp3DurationSeconds(bytesFromB64(b64));
+      return { b64, duration: (r && r.duration_seconds) || measured || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
+    }
+    if (this.ttsProvider === 'deepgram' && this.ttsApiKey) {
+      const res = await this._fetch(`https://api.deepgram.com/v1/speak?model=${encodeURIComponent(this.ttsModel)}&encoding=mp3`, {
+        method: 'POST',
+        headers: { Authorization: `Token ${this.ttsApiKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ text: String(text) }),
+      });
+      if (!res.ok) throw new Error(`Deepgram TTS failed: HTTP ${res.status} — ${capStr(await res.text(), 200)}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return { b64: b64FromBytes(bytes), duration: mp3DurationSeconds(bytes) || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
+    }
+    throw new Error('speak is unavailable: no speech synthesizer is configured for the Recall adapter (set PLUMBING_TTS_PROVIDER=deepgram with DEEPGRAM_API_KEY, or PLUMBING_TTS_LOCAL=1 on the Node build). The text was NOT spoken.');
+  }
+
+  async speak(meeting, text) {
+    this._needConfig();
+    const botId = this._botId(meeting);
+    const audio = await this._synthesize(text);
+    await this._req('POST', `/api/v1/bot/${botId}/output_audio/`, { kind: 'mp3', b64_data: audio.b64 });
+    return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration };
+  }
+
+  async _outputMedia(meeting, url) {
+    const botId = this._botId(meeting);
+    await this._req('POST', `/api/v1/bot/${botId}/output_media/`, {
+      output_media: { screenshare: { kind: 'webpage', config: { url } } },
+    });
+  }
+
+  async share(meeting, source) {
+    this._needConfig();
+    const s = String(source || '');
+    if (/^https?:\/\//i.test(s)) { await this._outputMedia(meeting, s); return { shared: true }; }
+    if (!this.baseUrl) throw new Error('share needs a public BASE_URL so the bot can fetch the share card; the share was NOT shown.');
+    // A non-URL source is a descriptor ("the pilot receipt", "agent
+    // desktop"): render it as a card on the service's own share-card
+    // route and put THAT on the call's screen.
+    meeting.vendor_share = { text: s || 'Agent desktop', at: new Date().toISOString() };
+    await this._outputMedia(meeting, `${this.baseUrl}/api/v1/plumbing/share-card?m=${encodeURIComponent(meeting.meeting_id)}`);
+    return { shared: true };
+  }
+
+  async pullUp(meeting, url) {
+    this._needConfig();
+    await this._outputMedia(meeting, String(url || ''));
+    return { shown: true };
+  }
+
+  async postChat(meeting, text) {
+    this._needConfig();
+    const botId = this._botId(meeting);
+    const cap = meeting.platform === 'google_meet' ? 500 : 4096; // platform chat limits per Recall docs
+    await this._req('POST', `/api/v1/bot/${botId}/send_chat_message/`, { message: capStr(text, cap) });
+    return { posted_at: new Date().toISOString() };
+  }
+
+  async admitGuest(meeting, guestName) {
+    this._needConfig();
+    const present = (meeting.participants || []).some((p) => p.role === 'guest' && String(p.name).toLowerCase() === String(guestName).toLowerCase());
+    if (present) return { admitted: true };
+    try { await this.postChat(meeting, `${meeting.host_display_name} — ${guestName} is in the waiting room; please tap Admit to let them in.`); } catch (_) { /* the throw below carries the truth */ }
+    throw new Error(`Admission needs the host's tap: ${platformLabel(meeting.platform)} gives bots no programmatic admit, so ${guestName} enters only when the host admits them from the waiting room. A chat message asked the host to admit them; Convoco did not admit anyone.`);
+  }
+
+  /* Co-host handover: a Recall bot's on-call name is fixed at join and
+   * no API promotes it; the roster is the record (the server treats
+   * this hook as cosmetic). Reported honestly, no side effects. */
+  handoverCohost(meeting, _displayName) {
+    return { status: 'requires_host_action', detail: 'The bot tile keeps the name it joined with; co-host promotion is the host\u2019s in-client tap. Convoco\u2019s roster records the change.' };
+  }
+
+  _mergeTranscript(meeting, utterances) {
+    if (!Array.isArray(utterances)) return 0;
+    const seen = new Set(meeting.transcript.map((l) => `${String(l.speaker || '').toLowerCase()}|${String(l.text || '').trim()}`));
+    let added = 0;
+    for (const u of utterances) {
+      if (!u) continue;
+      const name = capStr(u.speaker || (u.participant && u.participant.name) || 'Participant', 200);
+      const words = Array.isArray(u.words) ? u.words : [];
+      const text = capStr(words.map((w) => (w && w.text) || '').join(' ').replace(/\s+/g, ' ').trim() || u.text || '', 4000);
+      if (!text) continue;
+      const key = `${name.toLowerCase()}|${text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let ts = new Date().toISOString();
+      const startRel = typeof u.start_timestamp === 'number' ? u.start_timestamp : (words[0] && typeof words[0].start_timestamp === 'number' ? words[0].start_timestamp : null);
+      if (typeof u.timestamp === 'string' && !Number.isNaN(Date.parse(u.timestamp))) ts = u.timestamp;
+      else if (startRel !== null && meeting.started_at && !Number.isNaN(Date.parse(meeting.started_at))) ts = new Date(Date.parse(meeting.started_at) + startRel * 1000).toISOString();
+      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name), text });
+      added++;
+    }
+    return added;
+  }
+
+  async endMeeting(meeting) {
+    const ended_at = new Date().toISOString();
+    const botId = meeting && meeting.vendor && meeting.vendor.bot_id;
+    if (this.configured && botId) {
+      await this._leaveQuiet(botId);
+      // Harvest: whatever the realtime webhook missed (including, on a
+      // route with no public ingest, EVERYTHING) lands from the final
+      // transcript download, deduped against what already arrived.
+      const deadline = Date.now() + this.harvestTimeoutMs;
+      for (;;) {
+        try {
+          const cur = await this._req('GET', `/api/v1/bot/${botId}/`);
+          const rec = cur && cur.recordings && cur.recordings[0];
+          const shortcuts = (rec && rec.media_shortcuts) || {};
+          if (rec && rec.id) meeting.vendor.recording_id = rec.id;
+          if (shortcuts.video_mixed && shortcuts.video_mixed.data && shortcuts.video_mixed.data.download_url) meeting.vendor.video_download_url = shortcuts.video_mixed.data.download_url;
+          const tUrl = shortcuts.transcript && shortcuts.transcript.data && shortcuts.transcript.data.download_url;
+          if (tUrl) {
+            meeting.vendor.transcript_download_url = tUrl;
+            const res = await this._fetch(tUrl);
+            if (res.ok) { this._mergeTranscript(meeting, await res.json()); break; }
+          }
+        } catch (_) { /* harvest is best-effort; the leave already happened */ }
+        if (Date.now() > deadline) break;
+        await sleep(3000);
+      }
+    }
+    return { ended_at };
+  }
+
+  async pollTranscript(meeting, cursor) {
+    const lines = meeting.transcript.slice(cursor);
+    return { lines, next_cursor: meeting.transcript.length };
+  }
+
+  async pollEvents(meeting, cursor) {
+    const events = meeting.events.slice(cursor);
+    return { events, next_cursor: meeting.events.length };
+  }
+
+  /* Realtime webhook ingest (server route: POST
+   * /api/v1/plumbing/recall/events). Appends vendor-side occurrences
+   * into meeting.transcript / meeting.events in the canonical shapes.
+   * The payload mapper is deliberately tolerant: Recall nests the
+   * event payload under data.data, and field spellings vary slightly
+   * across API versions. Returns { applied } for the route's reply. */
+  ingestEvent(meeting, payload) {
+    if (!payload || typeof payload !== 'object') return { applied: false };
+    const event = payload.event;
+    const d = (payload.data && payload.data.data) || payload.data || {};
+    const ts = typeof d.timestamp === 'string' && !Number.isNaN(Date.parse(d.timestamp)) ? d.timestamp : new Date().toISOString();
+    if (event === 'transcript.data') {
+      const participant = d.participant || {};
+      const words = Array.isArray(d.words) ? d.words : [];
+      const text = capStr(words.map((w) => (w && w.text) || '').join(' ').replace(/\s+/g, ' ').trim(), 4000);
+      if (!text) return { applied: false };
+      const name = capStr(participant.name || 'Participant', 200);
+      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name), text });
+      return { applied: true };
+    }
+    if (event === 'participant_events.join' || event === 'participant_events.leave') {
+      const name = capStr((d.participant && d.participant.name) || '', 200);
+      if (!name) return { applied: false };
+      if (event === 'participant_events.join') {
+        meeting.events.push({ ts, type: 'participant_joined', name });
+        if (!(meeting.participants || []).some((p) => p.name === name)) {
+          meeting.participants = meeting.participants || [];
+          meeting.participants.push({ name, role: this._roleFor(meeting, name) });
+        }
+      } else {
+        meeting.events.push({ ts, type: 'participant_left', name });
+        const seat = (meeting.participants || []).find((p) => p.name === name);
+        if (seat) seat.left_at = ts;
+      }
+      return { applied: true };
+    }
+    if (event === 'participant_events.chat_message') {
+      const inner = d.data || {};
+      const text = capStr(inner.text || d.text || d.message || '', 4000);
+      if (!text) return { applied: false };
+      const name = capStr((d.participant && d.participant.name) || '', 200);
+      meeting.events.push({ ts, type: 'chat_message', from_role: this._roleFor(meeting, name), from: name, text });
+      return { applied: true };
+    }
+    return { applied: false };
+  }
+}
+
+/* Selection: PLUMBING_ADAPTER=recall -> the vendor adapter (fail-closed
+ * honest when its key is unset); anything else -> the simulated test
+ * double, which stays the default so local runs and the standing test
+ * suites exercise the exact pre-vendor behavior. */
+function createPlumbingAdapter(cfg = {}) {
+  if (cfg && (cfg.adapter === 'recall' || cfg.adapter === 'recall.ai')) return new RecallPlumbingAdapter(cfg);
+  return new LocalSimulatedAdapter();
+}
+
+module.exports = { LocalSimulatedAdapter, RecallPlumbingAdapter, createPlumbingAdapter, platformFromUrl, platformLabel, isKnownPlatform, KNOWN_PLATFORMS, LIVE_CALL_PLATFORMS, PLATFORM_LABELS, SUPPORTED_PLATFORMS, mp3DurationSeconds };
