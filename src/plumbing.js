@@ -131,8 +131,12 @@ class LocalSimulatedAdapter {
   async join(meeting, displayName) {
     // Simulated call: the host is present; expected guests are "in the call"
     // once admitted via admit_guest. No waiting room / block in the local sim.
+    // The host seat is SYNTHETIC (swarm D7): the join inserts it so
+    // the room has the shape a call has, but no human has been
+    // observed yet — meeting counting must never treat it as the
+    // "another human present" evidence the published rule requires.
     meeting.participants = [
-      { name: meeting.host_display_name, role: 'host' },
+      { name: meeting.host_display_name, role: 'host', synthetic: true },
       { name: displayName, role: 'agent' },
     ];
     return { status: 'joined', display_name: displayName };
@@ -440,8 +444,12 @@ class RecallPlumbingAdapter {
       if (code === 'in_call_recording' || code === 'in_call_not_recording') {
         const rec = cur.recordings && cur.recordings[0];
         if (rec && rec.id) meeting.vendor.recording_id = rec.id;
+        // Synthetic seats (swarm D7), exactly as in the sim adapter:
+        // the bot being in the call proves the bot is there, not that
+        // a human is. Real participants land via ingestEvent as the
+        // vendor reports them, unflagged.
         meeting.participants = [
-          { name: meeting.host_display_name, role: 'host' },
+          { name: meeting.host_display_name, role: 'host', synthetic: true },
           { name: displayName, role: 'agent' },
         ];
         return { status: 'joined', display_name: displayName };

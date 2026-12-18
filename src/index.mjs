@@ -46,19 +46,46 @@ const { handleRequest, configure, store } = serverPkg;
 
 const pendingWrites = [];
 
+/* Persistence health (swarm D12): a failed state write used to
+ * vanish into a swallowed catch — the request answered fine and the
+ * state was simply gone on the next cold start, and the KV fallback
+ * re-hydrated from its snapshot on EVERY request, so a stale
+ * snapshot could silently resurrect entitlement state a newer
+ * request had already replaced. Failures are now counted, logged
+ * (visible in the Workers log), and stamped on responses via the
+ * x-convoco-persistence header until they stop, so the failure is a
+ * visible fact, not a silent loss. Persistence still never breaks a
+ * request; it just never fails quietly again. */
+const persistenceHealth = { failures: 0, last_error: null, last_failure_at: null };
+function noteWriteFailure(e) {
+  persistenceHealth.failures += 1;
+  persistenceHealth.last_error = String((e && e.message) || e || 'unknown').slice(0, 200);
+  persistenceHealth.last_failure_at = new Date().toISOString();
+  console.error('convoco: state write failed:', persistenceHealth.last_error);
+}
+function trackWrite(p) {
+  if (p && typeof p.catch === 'function') { pendingWrites.push(p); p.catch((e) => noteWriteFailure(e)); }
+}
+
+let kvHydrated = false;
 async function hydrateFromKV(env) {
   configure(env);
   if (env && env.CONVOCO_KV) {
     store.onSave = () => {
-      try {
-        const p = env.CONVOCO_KV.put('state/v1', store.serialize());
-        if (p && typeof p.catch === 'function') { pendingWrites.push(p); p.catch(() => {}); }
-      } catch (_) { /* persistence must never break a request */ }
+      try { trackWrite(env.CONVOCO_KV.put('state/v1', store.serialize())); }
+      catch (e) { noteWriteFailure(e); }
     };
-    try {
-      const raw = await env.CONVOCO_KV.get('state/v1');
-      if (raw) store.loadSnapshot(JSON.parse(raw));
-    } catch (_) { /* fresh state */ }
+    // Hydrate ONCE per isolate (swarm D12): the fallback's job is to
+    // degrade, not to resurrect. The first request loads the KV
+    // snapshot; from then on this isolate's own writes are the
+    // truth, exactly as the Durable Object path hydrates once.
+    if (!kvHydrated) {
+      kvHydrated = true;
+      try {
+        const raw = await env.CONVOCO_KV.get('state/v1');
+        if (raw) store.loadSnapshot(JSON.parse(raw));
+      } catch (_) { /* fresh state */ }
+    }
   }
 }
 
@@ -122,7 +149,9 @@ async function runCore(request, env) {
     globalThis.fetch = realFetch;
   }
   if (pendingWrites.length) { const w = pendingWrites.splice(0); await Promise.allSettled(w); }
-  return new Response(res.bodyOut, { status: res.statusCode, headers: res.headersOut });
+  const headersOut = { ...(res.headersOut || {}) };
+  if (persistenceHealth.failures > 0) headersOut['x-convoco-persistence'] = `write-failures:${persistenceHealth.failures} last:${persistenceHealth.last_failure_at}`;
+  return new Response(res.bodyOut, { status: res.statusCode, headers: headersOut });
 }
 
 /* ------------------------- the state object -------------------------
@@ -149,10 +178,8 @@ export class ConvocoState {
       configure(env);
       const storage = this.state.storage;
       store.onSave = () => {
-        try {
-          const p = storage.put('state/v1', store.serialize());
-          if (p && typeof p.catch === 'function') { pendingWrites.push(p); p.catch(() => {}); }
-        } catch (_) { /* persistence must never break a request */ }
+        try { trackWrite(storage.put('state/v1', store.serialize())); }
+        catch (e) { noteWriteFailure(e); }
       };
       let raw = null;
       try { raw = await storage.get('state/v1'); } catch (_) { /* fresh state */ }
