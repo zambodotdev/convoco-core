@@ -582,7 +582,7 @@ const FREE_CAP_MS = 60 * 60 * 1000;
  *  live at the cap is ended by the service, at the cap, on the record.
  *  A meeting on a paid-active room never spends free allowance. */
 function settleMeeting(m, room) {
-  if (!m || m.count_settled) return;
+  if (!m) return;
   if (m.status !== 'live' && m.status !== 'ended') return;
   // The meeting's billing class was stamped at join: what the meeting
   // JOINED as is what it settles as. Reading the room's entitlement at
@@ -597,6 +597,13 @@ function settleMeeting(m, room) {
     m.ended_reason = 'free_meeting_cap';
     logTool(m, { action: 'ended', detail: 'Free meeting reached the 60-minute cap; Convoco ended it server-side.', instructed_by: 'system', result: 'ended' });
   }
+  // The counting settle is one-shot, but it must NOT gate the cap-end
+  // above: a meeting observed past the counting line (count_settled at
+  // minute 5) still has to be ended by the service when it crosses the
+  // cap at minute 60. Gate production run, 2026-12-18: a counted live
+  // meeting sat past its cap for 65+ minutes because the one-shot flag
+  // short-circuited every later settle — the cap branch never ran.
+  if (m.count_settled) return;
   if (m.status === 'live' && Date.now() - new Date(m.started_at).getTime() < 300 * 1000) return; // short of the counting line; may still cross it
   const endMs = m.ended_at ? new Date(m.ended_at).getTime() : Date.now();
   const durS = (endMs - new Date(m.started_at).getTime()) / 1000;
