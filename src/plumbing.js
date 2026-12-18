@@ -528,7 +528,7 @@ class RecallPlumbingAdapter {
     this._needConfig();
     const present = (meeting.participants || []).some((p) => p.role === 'guest' && String(p.name).toLowerCase() === String(guestName).toLowerCase());
     if (present) return { admitted: true };
-    try { await this.postChat(meeting, `${meeting.host_display_name} — ${guestName} is in the waiting room; please tap Admit to let them in.`); } catch (_) { /* the throw below carries the truth */ }
+    try { await this.postChat(meeting, `${meeting.host_display_name}: ${guestName} is in the waiting room; please tap Admit to let them in.`); } catch (_) { /* the throw below carries the truth */ }
     throw new Error(`Admission needs the host's tap: ${platformLabel(meeting.platform)} gives bots no programmatic admit, so ${guestName} enters only when the host admits them from the waiting room. A chat message asked the host to admit them; Convoco did not admit anyone.`);
   }
 
