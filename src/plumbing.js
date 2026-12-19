@@ -581,6 +581,21 @@ class RecallPlumbingAdapter {
     return first.length >= 2 && name === first;
   }
 
+  /* Host-binding provenance (take-1 fix, 2026-12-19): the host
+   * seat can be bound two ways — by an explicit is_host flag, or
+   * by the name rule below (Meet-shaped payloads that carry no
+   * flag). ids.host_by_name records which. Three rules keep a
+   * same-named participant from poisoning the binding (live
+   * defect: a stand-in bot named as the host, is_host false,
+   * reached the name rule first, bound the seat, and the real
+   * host's chat mute resolved 'guest' all meeting):
+   * (1) a payload with is_host explicitly false NEVER binds the
+   * host seat via the name rule;
+   * (2) an is_host=true claimant DISPLACES a name-only binding —
+   * an explicit binding is never displaced;
+   * (3) when the bound host id's seat leaves, the binding clears
+   * (see the participant_events.leave branch of the ingest
+   * handler) so a rejoined host under a new id can bind. */
   _roleFor(meeting, name, participant) {
     if (!name) return 'guest';
     const v = meeting.vendor || (meeting.vendor = {});
@@ -591,11 +606,11 @@ class RecallPlumbingAdapter {
       if (ids.agent && pid === ids.agent) return 'agent';
       if (ids.host && pid === ids.host) return 'host';
       if (participant.is_host === true) {
-        if (!ids.host) { ids.host = pid; return 'host'; }
+        if (!ids.host || ids.host_by_name) { ids.host = pid; ids.host_by_name = false; return 'host'; }
         return 'guest';
       }
       if (botName && name === botName && !ids.agent) { ids.agent = pid; return 'agent'; }
-      if (!ids.host && this._isHostName(meeting, name)) { ids.host = pid; return 'host'; }
+      if (!ids.host && participant.is_host !== false && this._isHostName(meeting, name)) { ids.host = pid; ids.host_by_name = true; return 'host'; }
       return 'guest';
     }
     if (botName && name === botName) return 'agent';
@@ -1524,6 +1539,21 @@ class RecallPlumbingAdapter {
         meeting.events.push({ ts, type: 'participant_left', name });
         const seat = (meeting.participants || []).find((p) => p.name === name);
         if (seat) seat.left_at = ts;
+        /* Take-1 fix, rule (3): the departed seat frees the host
+         * binding. The bound id will never speak again; a host who
+         * rejoins arrives under a new id and must be able to bind.
+         * The leaver is identified by the leave payload's own id,
+         * falling back to the id recorded on the name-matched seat
+         * (the participants array dedupes by name, so the fallback
+         * only fires when that seat IS the bound host's). */
+        const ids = meeting.vendor && meeting.vendor.role_ids;
+        if (ids && ids.host) {
+          const rawLeaveId = d.participant && d.participant.id;
+          const leavePid = (typeof rawLeaveId === 'number' || typeof rawLeaveId === 'string') && String(rawLeaveId) !== ''
+            ? String(rawLeaveId)
+            : (seat && seat.participant_id) || null;
+          if (leavePid && leavePid === ids.host) { ids.host = null; ids.host_by_name = false; }
+        }
       }
       return { applied: true };
     }
