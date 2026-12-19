@@ -4984,6 +4984,64 @@ document.getElementById('dc-who').addEventListener('click', async () => {
         }
         return send(res, 200, { recorder_id: record.bot_id, bot_id: record.bot_id, bot_name: record.bot_name, platform: record.platform, status: record.status, created_at: record.created_at, stopped_at: record.stopped_at, ...(record.pointers || {}) });
       }
+      if (req.method === 'POST' && rest === 'standin/bots') {
+        // Stand-in host (2026-12-19, final-take promo): a plain
+        // speaking Recall bot under a name it is given, in the
+        // final take the host's own display name, filling his part
+        // in a produced demo he ordered. NOT a Convoco seat: it is
+        // created outside any meeting record, nothing it says is
+        // ingested as a host instruction, and it never appears on
+        // a receipt; its lines land only as its own participant
+        // entries on the call's record (the passive recorder's
+        // diarized transcript). Same dual gate as the recorder
+        // route: the deployment ingest secret in ?k= (the operator
+        // path) or the room's host key (hostGate, throttled). The
+        // record persists in store.recorders under kind 'standin'
+        // so a leave lands even across an isolate restart; the
+        // read/leave route below only matches that kind.
+        const ingestOk = !!PLUMBING_INGEST_SECRET && url.searchParams.get('k') === PLUMBING_INGEST_SECRET;
+        if (!ingestOk && !hostGate(req, res, room)) return;
+        if (typeof plumbing.startStandIn !== 'function') return send(res, 404, { error: 'not_supported', detail: 'This plumbing adapter does not create stand-in bots.' });
+        const b = await readBody(req);
+        const meetingUrl = capStr(b.meeting_url || '', 2000);
+        const platform = platformFromUrl(meetingUrl);
+        if (!platform || !LIVE_CALL_PLATFORMS.includes(platform)) return send(res, 400, { error: 'unsupported_platform', detail: 'The stand-in joins live-call platforms (Zoom, Google Meet, Microsoft Teams) only.' });
+        const botName = capStr(b.bot_name || '', 200).trim();
+        if (!botName) return send(res, 400, { error: 'standin_name_required', detail: 'The stand-in joins under the name it is given; bot_name is required.' });
+        if (/convoco co-host/i.test(botName)) return send(res, 400, { error: 'standin_name_reserved', detail: 'The stand-in is a plain seat, never an agent: its name cannot carry the co-host tile.' });
+        const audio = typeof b.audio_mp3_b64 === 'string' ? b.audio_mp3_b64 : '';
+        if (!audio || audio.length > 1400000) return send(res, 400, { error: 'standin_audio_required', detail: 'The stand-in speaks exactly one line: audio_mp3_b64 (one short mp3, base64) is required.' });
+        const out = await plumb(() => plumbing.startStandIn({ meetingUrl, botName, audioMp3B64: audio }));
+        if (out.err) return send(res, 502, out.err);
+        const h = out.res;
+        store.recorders.set(h.bot_id, { kind: 'standin', recorder_id: h.bot_id, bot_id: h.bot_id, room_id: room.room_id, bot_name: h.bot_name, meeting_url: meetingUrl, platform, status: h.status, created_at: now(), handle: h, spoken_at: h.spoken_at, duration_seconds: h.duration_seconds, pointers: null, stopped_at: null });
+        store.save();
+        return send(res, 201, { bot_id: h.bot_id, bot_name: h.bot_name, platform, status: h.status, spoken_at: h.spoken_at, duration_seconds: h.duration_seconds });
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && rest.startsWith('standin/bots/')) {
+        // Read a stand-in back, or (POST .../leave) take it out of
+        // the call: its part is done and the tiles stay clean.
+        // Same dual gate as the create route; auth precedes the
+        // lookup, and the lookup only matches kind 'standin'
+        // records, so a recorder id read through this route 404s.
+        const tail = rest.slice('standin/bots/'.length);
+        const isLeave = req.method === 'POST' && tail.endsWith('/leave');
+        if (req.method === 'POST' && !isLeave) return send(res, 404, { error: 'not_found' });
+        const botId = isLeave ? tail.slice(0, -'/leave'.length) : tail;
+        const ingestOk = !!PLUMBING_INGEST_SECRET && url.searchParams.get('k') === PLUMBING_INGEST_SECRET;
+        if (!ingestOk && !hostGate(req, res, room)) return;
+        const record = store.recorders.get(botId);
+        if (!record || record.room_id !== room.room_id || record.kind !== 'standin') return send(res, 404, { error: 'standin_not_found' });
+        if (isLeave && record.status !== 'left') {
+          if (typeof plumbing.leaveStandIn !== 'function') return send(res, 404, { error: 'not_supported', detail: 'This plumbing adapter does not leave stand-in bots.' });
+          const out = await plumb(() => plumbing.leaveStandIn(record.handle));
+          if (out.err) return send(res, 502, out.err);
+          record.status = 'left';
+          record.stopped_at = now();
+          store.save();
+        }
+        return send(res, 200, { bot_id: record.bot_id, bot_name: record.bot_name, platform: record.platform, status: record.status, spoken_at: record.spoken_at || null, duration_seconds: record.duration_seconds || null, created_at: record.created_at, left_at: record.stopped_at });
+      }
       if (req.method === 'GET' && rest === 'plan-summary') {
         // FO-N2 (elite swarm, 2026-12-18): the public plan summary the
         // checkout sheet checks before it creates a subscription, so

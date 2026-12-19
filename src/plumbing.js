@@ -1352,6 +1352,110 @@ class RecallPlumbingAdapter {
     };
   }
 
+  /* Stand-in host (2026-12-19, final-take promo): a THIRD bot in
+   * the call, a plain speaking seat under a name it is given (the
+   * host's own display name in the final take), created through
+   * the operator route for produced demos. It is NOT a Convoco
+   * seat: no realtime endpoints (nothing it says is ingested into
+   * any meeting record), no agent tile (assertAgentTile is never
+   * called on this path), and it never appears on a receipt. Its
+   * lines are its own participant entries on the CALL's record:
+   * the passive recorder's diarized transcript attributes them to
+   * its participant name, never as host-evidenced instructions.
+   * Unlike the recorder it CAN speak, and that is its whole job:
+   * the same silent-mp3 automatic_audio_output config as the
+   * agent's join enables the output_audio path, and it speaks
+   * exactly the one clip it is handed at create time, once, then
+   * leaves when told. */
+  async startStandIn({ meetingUrl, botName, audioMp3B64 } = {}) {
+    this._needConfig();
+    const platform = platformFromUrl(meetingUrl);
+    if (!platform || !LIVE_CALL_PLATFORMS.includes(platform)) {
+      throw new Error(`The stand-in joins live-call platforms only; cannot determine a covered platform from ${meetingUrl || 'the meeting URL'}.`);
+    }
+    const name = capStr(botName || '', 200).trim();
+    if (!name) throw new Error('The stand-in needs the name it joins under.');
+    if (!audioMp3B64 || typeof audioMp3B64 !== 'string') throw new Error('The stand-in needs its one line as an mp3 (base64).');
+    const duration = mp3DurationSeconds(bytesFromB64(audioMp3B64));
+    if (!duration || !(duration > 0)) throw new Error('The stand-in line is not a measurable mp3; it was NOT spoken.');
+    const body = {
+      meeting_url: meetingUrl,
+      bot_name: name,
+      metadata: { convoco_standin: 'true' },
+      automatic_audio_output: { in_call_recording: { data: { kind: 'mp3', b64_data: SILENCE_MP3_B64 } } },
+      recording_config: {
+        /* Same layout contract as the recorder's join, so the
+         * recorder's frame composes this seat the same way: gallery
+         * at all times, the screenshare overlapped, separate
+         * artifacts requested. The transcript provider rides along
+         * so the finished recording carries a diarized transcript;
+         * with no realtime endpoints registered, nothing streams
+         * into any Convoco meeting record. */
+        video_mixed_layout: 'gallery_view_v2',
+        video_mixed_participant_video_when_screenshare: 'overlap',
+        video_separate_mp4: {},
+        transcript: { provider: { recallai_streaming: { mode: 'prioritize_low_latency', language_code: 'en' } } },
+        include_bot_in_recording: { audio: true },
+      },
+    };
+    if (this.botVariant) body.variant = { [platform]: this.botVariant };
+    if (platform === 'zoom') {
+      const zoom = {};
+      if (this.zoomUserEmail) zoom.user_email = this.zoomUserEmail;
+      if (this.zoomObfTokenUrl) zoom.obf_token_url = this.zoomObfTokenUrl;
+      if (this.zoomZakUrl) zoom.zak_url = this.zoomZakUrl;
+      if (Object.keys(zoom).length) body.zoom = zoom;
+    }
+    const bot = await this._req('POST', '/api/v1/bot/', body);
+    if (!bot || !bot.id) throw new Error('Recall Create Bot returned no bot id for the stand-in.');
+    const handle = { bot_id: bot.id, bot_name: name, platform, meeting_url: meetingUrl, status: 'joining', spoken_at: null, duration_seconds: duration };
+    // Poll status_changes until the stand-in is in the call, parked
+    // in the waiting room past the pack's timeout, or fatally
+    // blocked: the recorder's join discipline, same shape.
+    const deadline = Date.now() + this.joinTimeoutMs;
+    let waiting = false;
+    let netErrors = 0;
+    for (;;) {
+      await sleep(2000);
+      let cur;
+      try { cur = await this._req('GET', `/api/v1/bot/${bot.id}/`); netErrors = 0; } catch (e) {
+        if (++netErrors > 10) { await this._leaveQuiet(bot.id); throw e; }
+        if (Date.now() > deadline) { await this._leaveQuiet(bot.id); throw new Error('Stand-in: status unreachable past the join deadline.'); }
+        continue;
+      }
+      const changes = (cur && cur.status_changes) || [];
+      const latest = changes.length ? changes[changes.length - 1] : null;
+      const code = (latest && latest.code) || (cur && cur.status && cur.status.code) || (typeof (cur && cur.status) === 'string' ? cur.status : '');
+      if (code === 'in_call_recording' || code === 'in_call_not_recording') { handle.status = 'in_call'; break; }
+      if (code === 'in_waiting_room') waiting = true;
+      if (code === 'fatal') {
+        await this._leaveQuiet(bot.id);
+        throw new Error(`Stand-in blocked by the platform: ${capStr((latest && (latest.sub_code || latest.message)) || 'recall_fatal', 300)}`);
+      }
+      if (code === 'call_ended' || code === 'done') throw new Error('Stand-in: the call ended before the stand-in got in.');
+      if (Date.now() > deadline) {
+        await this._leaveQuiet(bot.id);
+        throw new Error(waiting ? 'Stand-in: waiting-room timeout (never admitted).' : 'Stand-in: join timeout.');
+      }
+    }
+    /* In the call: speak the one line, exactly once. spoken_at is
+     * the inject moment; the clip then plays for duration_seconds. */
+    await this._injectAudio(bot.id, audioMp3B64);
+    handle.spoken_at = new Date().toISOString();
+    handle.status = 'spoken';
+    return handle;
+  }
+
+  /* The stand-in leaves: its part is done and the tiles stay
+   * clean. No harvest: the call's record is the passive recorder's
+   * job, and this bot's own recording is never used. */
+  async leaveStandIn(handle) {
+    if (!handle || !handle.bot_id) throw new Error('Stand-in: no stand-in handle to leave.');
+    await this._leaveQuiet(handle.bot_id);
+    handle.status = 'left';
+    return { left_at: new Date().toISOString() };
+  }
+
   async pollTranscript(meeting, cursor) {
     const lines = meeting.transcript.slice(cursor);
     /* partial_lines: the provisional words a participant is saying
