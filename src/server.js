@@ -4929,6 +4929,61 @@ document.getElementById('dc-who').addEventListener('click', async () => {
           screen_share_download_url: (m.vendor && m.vendor.screen_share_download_url) || null,
         });
       }
+      if (req.method === 'POST' && rest === 'recorder/bots') {
+        // Passive recorder (2026-12-19, real-call recorder run): a
+        // second, silent bot in the same call whose only job is to
+        // record it. Every proof recording before this run was made
+        // by the agent bot itself, and the vendor's mixer never
+        // renders the recording bot's own video into its own
+        // recording — the agent had no tile in any take (runs 5/6).
+        // From a second seat the agent is an ordinary participant
+        // and its tile is in the frame. Auth mirrors the re-harvest
+        // route above: the deployment ingest secret in ?k= (the
+        // operator path) or the room's host key (hostGate,
+        // throttled); the secret is checked before any state is
+        // touched, as on the ingest route. The record (handle +
+        // pointers) persists in store.recorders so a stop lands
+        // even across an isolate restart.
+        const ingestOk = !!PLUMBING_INGEST_SECRET && url.searchParams.get('k') === PLUMBING_INGEST_SECRET;
+        if (!ingestOk && !hostGate(req, res, room)) return;
+        if (typeof plumbing.startPassiveRecorder !== 'function') return send(res, 404, { error: 'not_supported', detail: 'This plumbing adapter does not create passive recorder bots.' });
+        const b = await readBody(req);
+        const meetingUrl = capStr(b.meeting_url || '', 2000);
+        const platform = platformFromUrl(meetingUrl);
+        if (!platform || !LIVE_CALL_PLATFORMS.includes(platform)) return send(res, 400, { error: 'unsupported_platform', detail: 'The passive recorder joins live-call platforms (Zoom, Google Meet, Microsoft Teams) only.' });
+        const botName = capStr(b.bot_name || 'recorder', 200).trim() || 'recorder';
+        if (/convoco co-host/i.test(botName)) return send(res, 400, { error: 'recorder_name_reserved', detail: 'The recorder is a passive seat, never an agent: its name cannot carry the co-host tile.' });
+        const out = await plumb(() => plumbing.startPassiveRecorder({ meetingUrl, botName }));
+        if (out.err) return send(res, 502, out.err);
+        const h = out.res;
+        store.recorders.set(h.bot_id, { recorder_id: h.bot_id, bot_id: h.bot_id, room_id: room.room_id, bot_name: h.bot_name, meeting_url: meetingUrl, platform, status: h.status, created_at: now(), handle: h, pointers: null, stopped_at: null });
+        store.save();
+        return send(res, 201, { recorder_id: h.bot_id, bot_id: h.bot_id, bot_name: h.bot_name, platform, status: h.status });
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && rest.startsWith('recorder/bots/')) {
+        // Read a recorder back, or (POST .../stop) leave the call
+        // and harvest its recording pointers (mixed + separate)
+        // through the fixed stability-poller harvest. Same dual
+        // gate as the create route; auth precedes the lookup.
+        const tail = rest.slice('recorder/bots/'.length);
+        const isStop = req.method === 'POST' && tail.endsWith('/stop');
+        if (req.method === 'POST' && !isStop) return send(res, 404, { error: 'not_found' });
+        const botId = isStop ? tail.slice(0, -'/stop'.length) : tail;
+        const ingestOk = !!PLUMBING_INGEST_SECRET && url.searchParams.get('k') === PLUMBING_INGEST_SECRET;
+        if (!ingestOk && !hostGate(req, res, room)) return;
+        const record = store.recorders.get(botId);
+        if (!record || record.room_id !== room.room_id) return send(res, 404, { error: 'recorder_not_found' });
+        if (isStop && record.status !== 'stopped') {
+          if (typeof plumbing.stopPassiveRecorder !== 'function') return send(res, 404, { error: 'not_supported', detail: 'This plumbing adapter does not stop passive recorder bots.' });
+          const out = await plumb(() => plumbing.stopPassiveRecorder(record.handle));
+          if (out.err) return send(res, 502, out.err);
+          record.pointers = out.res;
+          record.status = 'stopped';
+          record.stopped_at = now();
+          store.save();
+        }
+        return send(res, 200, { recorder_id: record.bot_id, bot_id: record.bot_id, bot_name: record.bot_name, platform: record.platform, status: record.status, created_at: record.created_at, stopped_at: record.stopped_at, ...(record.pointers || {}) });
+      }
       if (req.method === 'GET' && rest === 'plan-summary') {
         // FO-N2 (elite swarm, 2026-12-18): the public plan summary the
         // checkout sheet checks before it creates a subscription, so

@@ -25,6 +25,7 @@ class Store {
     this.webhookEvents = new Map();// PayPal event id -> { at, event_type, room_id } — processed-event ledger; replays are inert
     this.usedPaymentNonces = new Map(); // x402 authorization nonce -> { room_id, at, tx } — settled proofs are single-use
     this.selfTests = new Map();    // `${room_id}::${agent_label}` -> { nonce, checks, at } (ephemeral; binds the grade of record to a real run)
+    this.recorders = new Map();    // bot_id -> passive recorder record (operator route: handle + pointers; persisted so a stop survives an isolate restart)
     this.manifestFetches = [];     // {room_id, agent_label, at}
   }
 
@@ -33,7 +34,7 @@ class Store {
     // and an entry absent from it (a revoked token, a consumed device
     // code) must stop existing here too. Merging would resurrect
     // revocations on any isolate that had hydrated the entry earlier.
-    for (const m of [this.rooms, this.roomsBySlug, this.meetings, this.receipts, this.grades, this.payments, this.hosts, this.webhookEvents, this.usedPaymentNonces, this.deviceCodes, this.userCodes, this.tokens, this.refreshTokens, this.selfTests]) m.clear();
+    for (const m of [this.rooms, this.roomsBySlug, this.meetings, this.receipts, this.grades, this.payments, this.hosts, this.webhookEvents, this.usedPaymentNonces, this.deviceCodes, this.userCodes, this.tokens, this.refreshTokens, this.selfTests, this.recorders]) m.clear();
     try {
       for (const [k, v] of Object.entries(d.rooms || {})) { this.rooms.set(k, v); this.roomsBySlug.set(v.slug, k); }
       for (const [k, v] of Object.entries(d.meetings || {})) this.meetings.set(k, v);
@@ -55,6 +56,7 @@ class Store {
       for (const [k, v] of Object.entries(d.tokens || {})) this.tokens.set(k, v);
       for (const [k, v] of Object.entries(d.refreshTokens || {})) this.refreshTokens.set(k, v);
       for (const [k, v] of Object.entries(d.selfTests || {})) this.selfTests.set(k, v);
+      for (const [k, v] of Object.entries(d.recorders || {})) this.recorders.set(k, v);
     } catch (_) { /* fresh store */ }
   }
 
@@ -73,6 +75,7 @@ class Store {
       tokens: Object.fromEntries(this.tokens),
       refreshTokens: Object.fromEntries(this.refreshTokens),
       selfTests: Object.fromEntries(this.selfTests),
+      recorders: Object.fromEntries(this.recorders),
     });
   }
 

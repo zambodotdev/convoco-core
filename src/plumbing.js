@@ -1206,6 +1206,152 @@ class RecallPlumbingAdapter {
     return this._harvestSeparateVideos(meeting);
   }
 
+  /* Passive recorder (2026-12-19, real-call recorder run): a SECOND
+   * bot in the same call whose only job is to record it. Every
+   * recording the proof program had made up to this run was made by
+   * the agent bot itself, and the vendor's mixer does not render the
+   * RECORDING bot's own video into its own recording — speaker view,
+   * gallery view, camera-page mode and the separate tracks all came
+   * back with the host's name tile where the agent's picture should
+   * be (host-voice-control-1219.md, runs 5 and 6). From a second
+   * seat the agent is an ordinary participant, so its tile, its
+   * voice and its screenshare are all in the frame the way any
+   * participant's are. That is the whole reason this bot exists.
+   *
+   * Passive is a hard property, enforced by what the Create Bot
+   * body does NOT carry: no automatic_audio_output (it can never
+   * speak), no realtime_endpoints (nothing it hears is ingested
+   * into any meeting record), no output media (it never shares).
+   * It joins under the plain name it is given ("recorder" by
+   * default) — never the agent tile: assertAgentTile guards the
+   * agent's join, and this path deliberately never calls it,
+   * because the recorder is not an agent and must never be mistaken
+   * for one on a roster or a receipt.
+   *
+   * Returns a handle whose `meeting` is a meeting-shaped record
+   * (vendor block + empty transcript/events) that endMeeting can
+   * harvest unchanged — the leave, the final-transcript merge and
+   * the separate-artifact stability poller all reuse the agent
+   * path's proven code instead of growing a second harvester. */
+  async startPassiveRecorder({ meetingUrl, botName } = {}) {
+    this._needConfig();
+    const platform = platformFromUrl(meetingUrl);
+    if (!platform || !LIVE_CALL_PLATFORMS.includes(platform)) {
+      throw new Error(`The passive recorder joins live-call platforms only; cannot determine a covered platform from ${meetingUrl || 'the meeting URL'}.`);
+    }
+    const name = capStr(botName || 'recorder', 200).trim() || 'recorder';
+    const body = {
+      meeting_url: meetingUrl,
+      bot_name: name,
+      metadata: { convoco_recorder: true },
+      recording_config: {
+        /* Same layout contract as the agent's join: gallery at all
+         * times (never a speaker view that can pin one tile), the
+         * screenshare overlapped rather than replacing the gallery,
+         * and the separate artifacts requested so the harvest can
+         * store them alongside the mixed file. The transcript
+         * provider rides along so the finished recording carries a
+         * diarized transcript shortcut for the record; with no
+         * realtime endpoints registered, nothing streams anywhere. */
+        video_mixed_layout: 'gallery_view_v2',
+        video_mixed_participant_video_when_screenshare: 'overlap',
+        video_separate_mp4: {},
+        transcript: { provider: { recallai_streaming: { mode: 'prioritize_low_latency', language_code: 'en' } } },
+        include_bot_in_recording: { audio: true },
+      },
+    };
+    if (this.botVariant) body.variant = { [platform]: this.botVariant };
+    if (platform === 'zoom') {
+      const zoom = {};
+      if (this.zoomUserEmail) zoom.user_email = this.zoomUserEmail;
+      if (this.zoomObfTokenUrl) zoom.obf_token_url = this.zoomObfTokenUrl;
+      if (this.zoomZakUrl) zoom.zak_url = this.zoomZakUrl;
+      if (Object.keys(zoom).length) body.zoom = zoom;
+    }
+    const bot = await this._req('POST', '/api/v1/bot/', body);
+    if (!bot || !bot.id) throw new Error('Recall Create Bot returned no bot id for the passive recorder.');
+    const startedAt = new Date().toISOString();
+    const handle = {
+      bot_id: bot.id,
+      bot_name: name,
+      platform,
+      meeting_url: meetingUrl,
+      status: 'joining',
+      meeting: {
+        meeting_id: `recorder_${bot.id}`,
+        join_url: meetingUrl,
+        platform,
+        started_at: startedAt,
+        host_display_name: null,
+        /* One seat of its own, so the separate-artifact harvester's
+         * camera-owed rule holds: a screenshare-only part set is
+         * never the finished set for this recording either. */
+        participants: [{ name, role: 'recorder' }],
+        transcript: [],
+        events: [],
+        partial_lines: [],
+        vendor: { provider: 'recall', bot_id: bot.id, bot_name: name, region: this.region },
+      },
+    };
+    // Poll status_changes until the recorder is in the call, parked
+    // in the waiting room past the pack's timeout, or fatally
+    // blocked — the join()'s discipline, minus the agent semantics.
+    const deadline = Date.now() + this.joinTimeoutMs;
+    let waiting = false;
+    let netErrors = 0;
+    for (;;) {
+      await sleep(2000);
+      let cur;
+      try { cur = await this._req('GET', `/api/v1/bot/${bot.id}/`); netErrors = 0; } catch (e) {
+        if (++netErrors > 10) { await this._leaveQuiet(bot.id); throw e; }
+        if (Date.now() > deadline) { await this._leaveQuiet(bot.id); throw new Error('Passive recorder: status unreachable past the join deadline.'); }
+        continue;
+      }
+      const changes = (cur && cur.status_changes) || [];
+      const latest = changes.length ? changes[changes.length - 1] : null;
+      const code = (latest && latest.code) || (cur && cur.status && cur.status.code) || (typeof (cur && cur.status) === 'string' ? cur.status : '');
+      if (code === 'in_call_recording' || code === 'in_call_not_recording') {
+        const rec = cur.recordings && cur.recordings[0];
+        if (rec && rec.id) handle.meeting.vendor.recording_id = rec.id;
+        handle.status = 'recording';
+        return handle;
+      }
+      if (code === 'in_waiting_room') waiting = true;
+      if (code === 'fatal') {
+        await this._leaveQuiet(bot.id);
+        throw new Error(`Passive recorder blocked by the platform: ${capStr((latest && (latest.sub_code || latest.message)) || 'recall_fatal', 300)}`);
+      }
+      if (code === 'call_ended' || code === 'done') {
+        throw new Error('Passive recorder: the call ended before the recorder got in.');
+      }
+      if (Date.now() > deadline) {
+        await this._leaveQuiet(bot.id);
+        throw new Error(waiting ? 'Passive recorder: waiting-room timeout (never admitted).' : 'Passive recorder: join timeout.');
+      }
+    }
+  }
+
+  /* Stop the passive recorder and harvest its recording: the leave
+   * and both harvests (final transcript + mixed pointers, then the
+   * separate artifacts on the stability poller) are endMeeting's,
+   * run against the handle's meeting-shaped record. Returns the
+   * recording pointers the operator route answers with. */
+  async stopPassiveRecorder(handle) {
+    if (!handle || !handle.meeting) throw new Error('Passive recorder: no recorder handle to stop.');
+    await this.endMeeting(handle.meeting);
+    const v = handle.meeting.vendor || {};
+    handle.status = 'stopped';
+    return {
+      recording_id: v.recording_id || null,
+      video_download_url: v.video_download_url || null,
+      transcript_download_url: v.transcript_download_url || null,
+      screen_share_download_url: v.screen_share_download_url || null,
+      video_separate: v.video_separate || null,
+      video_separate_complete: typeof v.video_separate_complete === 'boolean' ? v.video_separate_complete : null,
+      transcript_lines: (handle.meeting.transcript || []).length,
+    };
+  }
+
   async pollTranscript(meeting, cursor) {
     const lines = meeting.transcript.slice(cursor);
     /* partial_lines: the provisional words a participant is saying
