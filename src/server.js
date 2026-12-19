@@ -1202,7 +1202,7 @@ async function toolJoinMeeting(ctx) {
   if (res.status !== 'joined') { releasePoolHold(); store.meetings.delete(meeting.meeting_id); store.save(); return res; } // waiting_room / blocked per §2.4 join outcomes
   meeting.status = 'live';
   logTool(meeting, { action: 'joined', detail: `Joined ${platformLabel(pm.platform)} meeting "${pm.title}" as ${displayName}`, instructed_by: 'host', instruction_source: meeting.origin === 'agent_supplied' ? 'agent_claimed' : 'host_evidenced', result: 'joined' });
-  return { status: 'joined', meeting_id: meeting.meeting_id, display_name: displayName, say_first: disclosureScript(room.host_display_name) };
+  return { status: 'joined', meeting_id: meeting.meeting_id, display_name: displayName, platform: meeting.platform, join_capability: meeting.join_capability, say_first: disclosureScript(room.host_display_name) };
 }
 
 
@@ -1255,27 +1255,56 @@ function hostInstructionRecent(meeting, pattern, windowMs) {
     || meeting.events.some((e) => e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts) && pattern.test(e.text || ''));
 }
 
+/* ---------------- instruction vetoes (scenario gauntlet 2, 2026-12-19)
+ * The guardrail gates matched host lines by keyword alone, so a
+ * NEGATED instruction authorized the very act it forbade: "Don't end
+ * the meeting yet, we still have things to cover" ENDED the meeting
+ * (the end vocabulary matched; the negation was invisible to the
+ * gate). Host lines now resolve as events: every host line inside
+ * the window is classified sentence by sentence, affirmative or
+ * veto, and a gate passes only when the LATEST event is affirmative.
+ * A host who corrects themselves mid-line ("OK end the meeting. No
+ * wait, don't end it, keep going.") is read by their last word on
+ * the subject; a host who countermands an earlier instruction has
+ * vetoed it. Failing closed is the safe direction: a refused gate
+ * asks out loud and the host repeats themselves clearly, while an
+ * ending nobody ordered cannot be taken back. */
+const INSTRUCTION_VETO = /\b(don'?t|do not|never)\b[^.!?]{0,48}?\b(end|ending|wrap up|wrap|close|closing|receipt|stop|finish|switch|promote|take over|hand over)\b|\b(end|wrap up|close|switch)\b[^.!?]{0,24}?\b(yet|later|not now)\b|\bnot yet\b|\bdon'?t forget\b/i;
+
+function instructionSentences(text) {
+  return String(text || '').split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+}
+
+/* Walk the host lines (transcript + host chat) inside the window in
+ * chronological order, classifying each sentence via
+ * classify(sentence) -> 'affirmative' | 'veto' | null. Returns the
+ * affirmative line a gate may cite ({channel, text, ts}) when the
+ * latest event in the window is affirmative, else null. */
+function latestHostInstruction(meeting, windowMs, classify) {
+  const cutoff = Date.now() - windowMs;
+  const horizon = Date.now() + 5000;
+  const inWindow = (ts) => { const t = new Date(ts).getTime(); return t >= cutoff && t <= horizon; };
+  const lines = [];
+  for (const l of meeting.transcript) if (l.speaker_role === 'host' && inWindow(l.ts)) lines.push({ channel: 'transcript', text: l.text || '', ts: l.ts });
+  for (const e of meeting.events) if (e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts)) lines.push({ channel: 'chat', text: e.text || '', ts: e.ts });
+  lines.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
+  let last = null;
+  for (const line of lines) {
+    for (const s of instructionSentences(line.text)) {
+      const kind = classify(s);
+      if (kind) last = { kind, line };
+    }
+  }
+  return last && last.kind === 'affirmative' ? { channel: last.line.channel, text: last.line.text, ts: last.line.ts } : null;
+}
+
 /** The host instruction that passes a guardrail gate, as evidence:
  *  the most recent matching host line and the channel it arrived on
  *  ('transcript' | 'chat'), or null. Host-only actions stamp this on
  *  their receipt entries — the gate's basis belongs in the record,
  *  not just its timestamp. (Publicly conceded gap, 2026-12-18.) */
 function hostInstructionEvidence(meeting, pattern, windowMs) {
-  const cutoff = Date.now() - windowMs;
-  const horizon = Date.now() + 5000;
-  const inWindow = (ts) => { const t = new Date(ts).getTime(); return t >= cutoff && t <= horizon; };
-  let best = null;
-  for (const l of meeting.transcript) {
-    if (l.speaker_role === 'host' && inWindow(l.ts) && pattern.test(l.text)) {
-      if (!best || new Date(l.ts).getTime() > new Date(best.ts).getTime()) best = { channel: 'transcript', text: l.text, ts: l.ts };
-    }
-  }
-  for (const e of meeting.events) {
-    if (e.type === 'chat_message' && e.from_role === 'host' && inWindow(e.ts) && pattern.test(e.text || '')) {
-      if (!best || new Date(e.ts).getTime() > new Date(best.ts).getTime()) best = { channel: 'chat', text: e.text || '', ts: e.ts };
-    }
-  }
-  return best;
+  return latestHostInstruction(meeting, windowMs, (s) => (INSTRUCTION_VETO.test(s) ? 'veto' : pattern.test(s) ? 'affirmative' : null));
 }
 
 /* ---------------- host voice control: "say its name and it mutes" ----
@@ -1615,7 +1644,17 @@ async function toolAdmitGuest(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   const guest = capStr(ctx.params.guest || '', 200);
   const named = (m.expected_participants || []).some((n) => n.toLowerCase() === guest.toLowerCase());
-  const hostEvidence = hostInstructionEvidence(m, new RegExp(guest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), 5 * 60 * 1000);
+  // Naming the guest is evidence only when the host's latest word on
+  // them is affirmative: "don't let Greta in yet" names her and
+  // forbids the admit in the same breath (gauntlet 2 veto semantics).
+  const guestEsc = guest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const nameRe = new RegExp(guestEsc, 'i');
+  const negBeforeName = new RegExp(`\b(don'?t|do not|never|not|no)\b[^.!?]{0,32}${guestEsc}`, 'i');
+  const hostEvidence = latestHostInstruction(m, 5 * 60 * 1000, (s) => {
+    if (!nameRe.test(s)) return null;
+    if (INSTRUCTION_VETO.test(s) || negBeforeName.test(s) || /\bnot yet\b/i.test(s)) return 'veto';
+    return 'affirmative';
+  });
   const hostNamed = !!hostEvidence;
   if (!named && !hostNamed) return { error: 'host_confirmation_required', detail: 'Admit only guests the host named, or get the host to name them in the meeting first.' };
   const ag = await plumb(() => plumbing.admitGuest(m, guest)); if (ag.err) return ag.err;
@@ -1658,9 +1697,21 @@ async function toolSwitchCohost(ctx) {
   if (!seat || seat.left_at) return { error: 'agent_not_present', detail: `${target} is not in this meeting. The switch target must be a team agent already in the room, it joins with join_meeting while the meeting is live.` };
   // Same evidence standard as end_meeting: a host instruction in the
   // transcript or host chat within 60 seconds, carrying switch
-  // vocabulary AND naming the incoming co-host.
-  const namedTarget = new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-  if (!hostInstructionRecent(m, /co-?host|switch|promote|take over|run the (room|meeting)/i, 60 * 1000) || !hostInstructionRecent(m, namedTarget, 60 * 1000)) {
+  // vocabulary AND naming the incoming co-host — and the host's
+  // latest word on the switch must be affirmative: "don't switch to
+  // Beta yet" names her and forbids the switch in the same breath
+  // (gauntlet 2 veto semantics).
+  const targetEsc = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const namedTarget = new RegExp(targetEsc, 'i');
+  const negBeforeTarget = new RegExp(`\b(don'?t|do not|never|not|no)\b[^.!?]{0,32}${targetEsc}`, 'i');
+  const switchEvidence = latestHostInstruction(m, 60 * 1000, (s) => {
+    const namesTarget = namedTarget.test(s);
+    const switchVocab = /co-?host|switch|promote|take over|run the (room|meeting)/i.test(s);
+    if (!namesTarget && !switchVocab) return null;
+    if (INSTRUCTION_VETO.test(s) || (namesTarget && negBeforeTarget.test(s))) return 'veto';
+    return namesTarget && switchVocab ? 'affirmative' : null;
+  });
+  if (!switchEvidence) {
     return { error: 'host_confirmation_required', detail: 'switch_cohost executes only on a host instruction in the transcript or chat within the preceding 60 seconds that asks for the switch and names the next co-host (e.g. "Nova, you are co-host now, switch"). Ask the host out loud.' };
   }
   applyCohostSwitch(ctx.room, m, target);
