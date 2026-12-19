@@ -1811,6 +1811,36 @@ function computeGrade(checks, self, observed) {
   return 'listen-only';
 }
 
+/* The grading probe (grade-seam fix, 2026-12-18): the vendor probe
+ * answers only for the live-call route — for any other platform it
+ * reports ok:false BY DESIGN, because the vendor does not join that
+ * call. Grading straight off that answer was the seam: a room whose
+ * pending meeting is a custom link (or Webex, Whereby, Jitsi, Zoho,
+ * GoTo, a phone bridge) graded its agent "cannot run" even though
+ * join_meeting seats that meeting in the Convoco room and the agent
+ * gets the full in-room capability — seat, in-room speak, actions,
+ * receipt (platform-coverage: those platforms are room_only, and
+ * join_capability already discloses the class in the manifest and
+ * the room context before any join). The grade must stand on the
+ * capability the meeting actually gets, so the grading probe is
+ * per-class:
+ *   live_call — the vendor probe decides, exactly as before.
+ *   room_only — the room itself is the plumbing: the adapter seats
+ *     the meeting in-room with no vendor call at all, so the
+ *     server-observed fact is that the plumbing carries the
+ *     meeting, in the room. The probe passes for that class.
+ * The record keeps the class (checks.plumbing_capability) so the
+ * grade of record says what was actually probed. B1 is untouched:
+ * the grade still binds to the stored run, the nonce, and the
+ * echoed transcript probe, and the self-report can still only
+ * lower it — this changes only what the SERVER's own probe asserts
+ * about the server's own plumbing, per platform class. */
+async function probeForGrading(platform) {
+  const probe = await plumbing.probe(platform);
+  const capability = LIVE_CALL_PLATFORMS.includes(platform) ? 'live_call' : (isKnownPlatform(platform) ? 'room_only' : null);
+  return { probe, capability, ok: probe.ok || capability === 'room_only' };
+}
+
 async function runSelfTest(req, room) {
   const a = authAgent(req, room.room_id);
   if (a.error) return { status: a.status, body: { error: a.error } };
@@ -1821,9 +1851,10 @@ async function runSelfTest(req, room) {
   checks.auth_valid = true; // reached here with a valid room-scoped token
   checks.transport_round_trip = typeof body.nonce === 'string' && body.nonce.length > 0;
   const platform = room.pending_meeting ? room.pending_meeting.platform : 'zoom';
-  const probe = await plumbing.probe(platform);
-  checks.meeting_plumbing_probe = probe.ok;
-  checks.plumbing_probe = probe.ok; // canonical key (the report path's name); alias kept for readers of the first build
+  const grading = await probeForGrading(platform);
+  checks.meeting_plumbing_probe = grading.ok;
+  checks.plumbing_probe = grading.ok; // canonical key (the report path's name); alias kept for readers of the first build
+  checks.plumbing_capability = grading.capability; // live_call | room_only: the class this grade was probed against
   checks.transcript_event_channel_opens = true; // channel state is server-side; opening = a cursor read succeeds
   try { await plumbing.pollEvents({ transcript: [], events: [] }, 0); } catch (_) { checks.transcript_event_channel_opens = false; }
   // Bind this run server-side: the grade of record is issued only against
@@ -1899,20 +1930,26 @@ async function runSelfTestReport(req, room) {
     plumbing_probe: !!prior.checks.meeting_plumbing_probe, transcript_event_channel_opens: !!prior.checks.transcript_event_channel_opens,
   };
   // Re-run the plumbing probe for the record rather than trusting the report.
-  const probe = await plumbing.probe(room.pending_meeting ? room.pending_meeting.platform : 'zoom');
-  checks.plumbing_probe = probe.ok;
+  // The grading probe is per capability class (grade-seam fix): a
+  // room_only pending meeting is carried by the room itself, so the
+  // vendor probe's by-design ok:false for that class must not grade
+  // the agent "cannot run" for a join that seats and works.
+  const grading = await probeForGrading(room.pending_meeting ? room.pending_meeting.platform : 'zoom');
+  checks.plumbing_probe = grading.ok;
+  checks.plumbing_capability = grading.capability;
   // Observed behavior (swarm B1): the round trip happened (the agent
   // is authenticated and answering), the plumbing probe is the
   // server's own, and the transcript read is proven by the echoed
   // probe phrase — or it did not happen, whatever the report claims.
   const observed = {
     tool_round_trip: true,
-    plumbing_probe: probe.ok,
+    plumbing_probe: grading.ok,
+    plumbing_capability: grading.capability,
     transcript_read: !!(prior.probe_phrase && typeof self.transcript_probe === 'string' && self.transcript_probe.includes(prior.probe_phrase)),
   };
   checks.transcript_probe_echoed = observed.transcript_read;
   const grade = computeGrade(
-    { auth_valid: true, transport_round_trip: checks.transport_round_trip, plumbing_probe: probe.ok },
+    { auth_valid: true, transport_round_trip: checks.transport_round_trip, plumbing_probe: grading.ok },
     {
       can_call_tools: !!self.can_call_tools, can_speak: !!self.can_speak,
       can_share_screen: !!self.can_share_screen, can_read_transcript: !!self.can_read_transcript,

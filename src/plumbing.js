@@ -217,6 +217,12 @@ class LocalSimulatedAdapter {
 /*    throws; nothing is ever silently "spoken" into the transcript.   */
 /*  - Selected-but-unconfigured is fail-closed: probe() reports        */
 /*    ok:false (the self-test grades "cannot run") and join() throws.  */
+/*  - probe() speaks for the live-call route only: for a platform      */
+/*    outside LIVE_CALL_PLATFORMS it returns ok:false BY DESIGN (the   */
+/*    meeting runs in the Convoco room instead — join()'s room_only    */
+/*    path below). The self-test's grading probe (probeForGrading in   */
+/*    server.js) is per capability class; it never grades a room_only  */
+/*    meeting off this answer.                                         */
 /* ------------------------------------------------------------------ */
 
 const RECALL_REALTIME_EVENTS = ['transcript.data', 'participant_events.join', 'participant_events.leave', 'participant_events.chat_message'];
