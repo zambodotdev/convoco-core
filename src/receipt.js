@@ -238,10 +238,11 @@ const ACTION_TO_TOOL = {
   action_item_closed: 'close_action_item',
   agent_muted: 'agent_muted',
   agent_unmuted: 'agent_unmuted',
+  host_question: 'host_question',
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
-const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result', 'item_id', 'outcome'];
+const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result', 'item_id', 'outcome', 'unplayed_seconds', 'resume_gap_seconds', 'question_gap_seconds'];
 
 /** Build one canonical log entry: fixed key order, undefined fields omitted. */
 function canonicalEntry(e) {
@@ -295,6 +296,13 @@ function mintEntryReceipt(entry, toolVersion) {
   // agent's, labeled as such in the detail and in instructed_by.
   if (entry.item_id !== undefined && entry.item_id !== null) inputs.item_id = entry.item_id;
   if (entry.outcome !== undefined && entry.outcome !== null) inputs.outcome = entry.outcome;
+  // Server-measured voice/question stamps (swarm argue 3, C3-4/C3-5):
+  // the cut remainder on a muted entry, the resume gap and the
+  // question-to-answer gap on spoke entries. Committed like every
+  // other stamp, so the numbers a reader quotes are hash-bound.
+  if (entry.unplayed_seconds !== undefined && entry.unplayed_seconds !== null) inputs.unplayed_seconds = entry.unplayed_seconds;
+  if (entry.resume_gap_seconds !== undefined && entry.resume_gap_seconds !== null) inputs.resume_gap_seconds = entry.resume_gap_seconds;
+  if (entry.question_gap_seconds !== undefined && entry.question_gap_seconds !== null) inputs.question_gap_seconds = entry.question_gap_seconds;
   const raw = canonicalPayloadBytes(toolName, inputs, entry.result == null ? '' : entry.result);
   return {
     id: newReceiptId(),
