@@ -2306,7 +2306,17 @@ async function createVaultOrder(room, rail) {
   } catch (e) {
     return { status: 502, body: { error: 'paypal_unreachable', detail: e.message } };
   }
-  if (!res.ok || !oj || !oj.id) return { status: 502, body: { error: 'paypal_order_create_failed', detail: `PayPal refused the order (HTTP ${res.status}); nothing was charged.` } };
+  if (!res.ok || !oj || !oj.id) {
+    // Surface PayPal's own refusal vocabulary (error name, first issue,
+    // debug id) — diagnostic identifiers PayPal publishes for exactly
+    // this purpose, never credentials — so a refused rail is debuggable
+    // from the answer instead of a bare status code.
+    const ppName = oj && oj.name ? String(oj.name) : null;
+    const ppIssue = oj && Array.isArray(oj.details) && oj.details[0] && oj.details[0].issue ? String(oj.details[0].issue) : null;
+    const ppDebug = oj && oj.debug_id ? String(oj.debug_id) : null;
+    const ppWhy = [ppName, ppIssue].filter(Boolean).join(' / ');
+    return { status: 502, body: { error: 'paypal_order_create_failed', detail: `PayPal refused the order (HTTP ${res.status}${ppWhy ? `: ${ppWhy}` : ''}); nothing was charged.`, paypal_debug_id: ppDebug } };
+  }
   // The order is bound to THIS room, on the room's own record: the
   // capture endpoint will only ever settle order ids found here.
   room.vault_orders = [...(room.vault_orders || []).filter((o) => o.status === 'created').slice(-4),
