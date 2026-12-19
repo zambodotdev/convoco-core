@@ -155,7 +155,7 @@ class LocalSimulatedAdapter {
     meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
     // Rough speaking duration: ~2.5 words per second.
     const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
-    return { spoken_at, duration_seconds: duration };
+    return { spoken_at, duration_seconds: duration, timing_ms: { synthesize_ms: 0, inject_ms: 0, cache_hit: false } };
   }
 
   async share(meeting, _source) { return { shared: true }; }
@@ -172,7 +172,7 @@ class LocalSimulatedAdapter {
 
   async pollTranscript(meeting, cursor) {
     const lines = meeting.transcript.slice(cursor);
-    return { lines, next_cursor: meeting.transcript.length };
+    return { lines, next_cursor: meeting.transcript.length, partial_lines: [] };
   }
 
   async pollEvents(meeting, cursor) {
@@ -225,7 +225,35 @@ class LocalSimulatedAdapter {
 /*    meeting off this answer.                                         */
 /* ------------------------------------------------------------------ */
 
-const RECALL_REALTIME_EVENTS = ['transcript.data', 'participant_events.join', 'participant_events.leave', 'participant_events.chat_message'];
+/* transcript.partial_data is subscribed alongside transcript.data:
+ * partials are how a conversational agent hears someone WHILE they
+ * are still talking (provisional words, replaced by the final line),
+ * instead of only learning what was said after the utterance closes.
+ * They land in meeting.partial_lines, never in meeting.transcript:
+ * the receipt and the host-instruction evidence read finals only. */
+const RECALL_REALTIME_EVENTS = ['transcript.data', 'transcript.partial_data', 'participant_events.join', 'participant_events.leave', 'participant_events.chat_message'];
+
+/* Synthesized-speech cache (speak latency lane, 2026-12-19). The
+ * disclosure script is the first line of every meeting and is a pure
+ * function of the host's name; agents also repeat short lines. TTS
+ * synthesis of an identical text under an identical voice is
+ * deterministic work already done, so the adapter keeps the audio:
+ * key provider|model|text, short texts only, small LRU. A cache hit
+ * takes the synthesis segment of the speak path to ~0ms. Module
+ * scope on purpose: the Worker build reconstructs the adapter per
+ * request, and the cache must outlive the instance (per isolate in
+ * the Worker, per process in Node). */
+const TTS_CACHE = new Map();
+const TTS_CACHE_MAX = 24;
+function ttsCacheGet(key) {
+  const v = TTS_CACHE.get(key);
+  if (v) { TTS_CACHE.delete(key); TTS_CACHE.set(key, v); }
+  return v || null;
+}
+function ttsCachePut(key, val) {
+  TTS_CACHE.set(key, val);
+  while (TTS_CACHE.size > TTS_CACHE_MAX) TTS_CACHE.delete(TTS_CACHE.keys().next().value);
+}
 
 /* A 0.31s silent mp3. Recall requires an automatic_audio_output config
  * at Create Bot before the Output Audio endpoint will accept speech;
@@ -431,7 +459,19 @@ class RecallPlumbingAdapter {
         video_mixed_layout: 'gallery_view_v2',
         video_mixed_participant_video_when_screenshare: 'overlap',
         video_separate_mp4: {},
-        transcript: { provider: { recallai_streaming: {} } },
+        /* mode is LOAD-BEARING (speak latency lane, 2026-12-19):
+         * Recall's own agent guide states that with
+         * recallai_streaming's mode undefined the default is
+         * prioritize_accuracy, under which "the transcript will not
+         * be generated in real-time and you will not receive
+         * transcript webhooks in seconds." The 2026-12-19 proof run
+         * (rcpt_a62fe91d2ec8) measured exactly that: every final
+         * transcript line landed ~18-19s after its utterance ended,
+         * which is the whole conversational delay. Low-latency mode
+         * is English-only per the same guide; conversation speed is
+         * the product requirement, and the post-call harvest still
+         * supplies the async transcript for the record. */
+        transcript: { provider: { recallai_streaming: { mode: 'prioritize_low_latency' } } },
         realtime_endpoints: endpoints,
         /* Recall EXCLUDES the bot's own audio from the call recording
          * unless this is set (their "Include meeting agents in
@@ -501,14 +541,23 @@ class RecallPlumbingAdapter {
   }
 
   async _synthesize(text) {
+    /* Cache first (see TTS_CACHE above): identical text under the
+     * same voice synthesizes once per isolate/process, not once per
+     * meeting. Only short texts (the disclosure, short replies) are
+     * cached; long one-off utterances stream through uncached. */
+    const cacheKey = String(text).length <= 1200 ? `${this.ttsProvider}|${this.ttsModel}|${String(text)}` : null;
+    if (cacheKey) {
+      const hit = ttsCacheGet(cacheKey);
+      if (hit) return { b64: hit.b64, duration: hit.duration, cache_hit: true };
+    }
+    let out;
     if (this.synthesize) {
       const r = await this.synthesize(text);
       const b64 = r && (r.mp3_b64 || r.b64_data);
       if (!b64) throw new Error('The configured speech synthesizer returned no audio.');
       const measured = mp3DurationSeconds(bytesFromB64(b64));
-      return { b64, duration: (r && r.duration_seconds) || measured || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
-    }
-    if (this.ttsProvider === 'deepgram' && this.ttsApiKey) {
+      out = { b64, duration: (r && r.duration_seconds) || measured || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
+    } else if (this.ttsProvider === 'deepgram' && this.ttsApiKey) {
       const res = await this._fetch(`https://api.deepgram.com/v1/speak?model=${encodeURIComponent(this.ttsModel)}&encoding=mp3`, {
         method: 'POST',
         headers: { Authorization: `Token ${this.ttsApiKey}`, 'content-type': 'application/json' },
@@ -516,9 +565,12 @@ class RecallPlumbingAdapter {
       });
       if (!res.ok) throw new Error(`Deepgram TTS failed: HTTP ${res.status} — ${capStr(await res.text(), 200)}`);
       const bytes = new Uint8Array(await res.arrayBuffer());
-      return { b64: b64FromBytes(bytes), duration: mp3DurationSeconds(bytes) || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
+      out = { b64: b64FromBytes(bytes), duration: mp3DurationSeconds(bytes) || Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5)) };
+    } else {
+      throw new Error('speak is unavailable: no speech synthesizer is configured for the Recall adapter (set PLUMBING_TTS_PROVIDER=deepgram with DEEPGRAM_API_KEY, or PLUMBING_TTS_LOCAL=1 on the Node build). The text was NOT spoken.');
     }
-    throw new Error('speak is unavailable: no speech synthesizer is configured for the Recall adapter (set PLUMBING_TTS_PROVIDER=deepgram with DEEPGRAM_API_KEY, or PLUMBING_TTS_LOCAL=1 on the Node build). The text was NOT spoken.');
+    if (cacheKey) ttsCachePut(cacheKey, { b64: out.b64, duration: out.duration });
+    return { b64: out.b64, duration: out.duration, cache_hit: false };
   }
 
   async speak(meeting, text) {
@@ -526,13 +578,21 @@ class RecallPlumbingAdapter {
       const spoken_at = new Date().toISOString();
       meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
       const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
-      return { spoken_at, duration_seconds: duration };
+      return { spoken_at, duration_seconds: duration, timing_ms: { synthesize_ms: 0, inject_ms: 0, cache_hit: false } };
     }
     this._needConfig();
     const botId = this._botId(meeting);
+    /* timing_ms (speak latency lane, 2026-12-19): the speak result
+     * carries the measured split of the path Convoco owns —
+     * synthesis vs vendor injection acceptance — so a slow turn is
+     * diagnosable from the tool result itself instead of guessed. */
+    const t0 = Date.now();
     const audio = await this._synthesize(text);
+    const synthesize_ms = Date.now() - t0;
+    const t1 = Date.now();
     await this._req('POST', `/api/v1/bot/${botId}/output_audio/`, { kind: 'mp3', b64_data: audio.b64 });
-    return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration };
+    const inject_ms = Date.now() - t1;
+    return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration, timing_ms: { synthesize_ms, inject_ms, cache_hit: !!audio.cache_hit } };
   }
 
   async _outputMedia(meeting, url, source = 'screenshare') {
@@ -624,6 +684,14 @@ class RecallPlumbingAdapter {
   _mergeTranscript(meeting, utterances) {
     if (!Array.isArray(utterances)) return 0;
     const seen = new Set(meeting.transcript.map((l) => `${String(l.speaker || '').toLowerCase()}|${String(l.text || '').trim()}`));
+    /* Normalized forms for the near-duplicate guard below: the live
+     * (low-latency) final and the async harvest transcript are two
+     * ASR passes over the same utterance and can differ in a word or
+     * punctuation; without a fuzzy check both would land on the
+     * receipt as two lines of one utterance (speak latency lane,
+     * 2026-12-19). */
+    const normText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const seenNorm = meeting.transcript.map((l) => ({ speaker: String(l.speaker || '').toLowerCase(), norm: normText(l.text) }));
     let added = 0;
     for (const u of utterances) {
       if (!u) continue;
@@ -633,7 +701,10 @@ class RecallPlumbingAdapter {
       if (!text) continue;
       const key = `${name.toLowerCase()}|${text}`;
       if (seen.has(key)) continue;
+      const norm = normText(text);
+      if (norm.length >= 12 && seenNorm.some((s) => s.speaker === name.toLowerCase() && s.norm.length >= 12 && (s.norm === norm || s.norm.includes(norm) || norm.includes(s.norm)))) continue;
       seen.add(key);
+      seenNorm.push({ speaker: name.toLowerCase(), norm });
       let ts = new Date().toISOString();
       const startRel = typeof u.start_timestamp === 'number' ? u.start_timestamp : (words[0] && typeof words[0].start_timestamp === 'number' ? words[0].start_timestamp : null);
       if (typeof u.timestamp === 'string' && !Number.isNaN(Date.parse(u.timestamp))) ts = u.timestamp;
@@ -731,7 +802,13 @@ class RecallPlumbingAdapter {
 
   async pollTranscript(meeting, cursor) {
     const lines = meeting.transcript.slice(cursor);
-    return { lines, next_cursor: meeting.transcript.length };
+    /* partial_lines: the provisional words a participant is saying
+     * RIGHT NOW (transcript.partial_data), one latest line per
+     * speaker, replaced as they keep talking and cleared when their
+     * final line lands. They are how a conversational agent starts
+     * thinking before the utterance closes; they are never part of
+     * the transcript, the receipt, or instruction evidence. */
+    return { lines, next_cursor: meeting.transcript.length, partial_lines: (meeting.partial_lines || []).slice() };
   }
 
   async pollEvents(meeting, cursor) {
@@ -750,6 +827,24 @@ class RecallPlumbingAdapter {
     const event = payload.event;
     const d = (payload.data && payload.data.data) || payload.data || {};
     const ts = typeof d.timestamp === 'string' && !Number.isNaN(Date.parse(d.timestamp)) ? d.timestamp : new Date().toISOString();
+    if (event === 'transcript.partial_data') {
+      /* Provisional words for an utterance still in progress: keep
+       * only the latest partial per speaker, and keep it OUT of
+       * meeting.transcript (receipt + instruction evidence read
+       * finals only). The final transcript.data for the speaker
+       * clears their partial below. */
+      const participant = d.participant || {};
+      const words = Array.isArray(d.words) ? d.words : [];
+      const text = capStr(words.map((w) => (w && w.text) || '').join(' ').replace(/\s+/g, ' ').trim(), 4000);
+      if (!text) return { applied: false };
+      const name = capStr(participant.name || 'Participant', 200);
+      meeting.partial_lines = meeting.partial_lines || [];
+      const line = { ts, speaker: name, speaker_role: this._roleFor(meeting, name), text, provisional: true };
+      const at = meeting.partial_lines.findIndex((l) => l.speaker === name);
+      if (at >= 0) meeting.partial_lines[at] = line; else meeting.partial_lines.push(line);
+      while (meeting.partial_lines.length > 12) meeting.partial_lines.shift();
+      return { applied: true };
+    }
     if (event === 'transcript.data') {
       const participant = d.participant || {};
       const words = Array.isArray(d.words) ? d.words : [];
@@ -757,6 +852,7 @@ class RecallPlumbingAdapter {
       if (!text) return { applied: false };
       const name = capStr(participant.name || 'Participant', 200);
       meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name), text });
+      if (meeting.partial_lines) meeting.partial_lines = meeting.partial_lines.filter((l) => l.speaker !== name);
       return { applied: true };
     }
     if (event === 'participant_events.join' || event === 'participant_events.leave') {
