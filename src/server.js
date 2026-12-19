@@ -2251,12 +2251,17 @@ function vaultOrderBody(room, rail) {
       paypal: {
         attributes: {
           vault: { store_in_vault: 'ON_SUCCESS', usage_type: 'MERCHANT', usage_pattern: 'SUBSCRIPTION_PREPAID' },
-          experience_context: {
-            shipping_preference: 'NO_SHIPPING',
-            user_action: 'PAY_NOW',
-            return_url: `${BASE_URL}/upgrade?room=${room.slug}`,
-            cancel_url: `${BASE_URL}/upgrade?room=${room.slug}`,
-          },
+        },
+        // experience_context is a SIBLING of attributes in the Orders
+        // v2 payment_source.paypal shape, not a child of it — nested,
+        // PayPal refused live with RETURN_URL_REQUIRED (2026-12-19,
+        // debug 037c21950819a): vaulting this source requires the
+        // return_url it reads at payment_source.paypal.experience_context.
+        experience_context: {
+          shipping_preference: 'NO_SHIPPING',
+          user_action: 'PAY_NOW',
+          return_url: `${BASE_URL}/upgrade?room=${room.slug}`,
+          cancel_url: `${BASE_URL}/upgrade?room=${room.slug}`,
         },
       },
     };
