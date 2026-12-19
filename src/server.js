@@ -2229,7 +2229,14 @@ function vaultOrderBody(room, rail) {
       billing_plan: {
         billing_cycles: [{
           tenure_type: 'REGULAR',
-          pricing_scheme: { price: { value: '29.00', currency_code: 'USD' } },
+          // PayPal named the required shape live (2026-12-19, debug
+          // 3718046ecccbd): pricing_scheme requires pricing_model, and
+          // the fixed amount rides in fixed_price — the earlier
+          // { price: ... } shape was refused MISSING_REQUIRED_PARAMETER.
+          pricing_scheme: {
+            pricing_model: 'VOLUME',
+            fixed_price: { value: '29.00', currency_code: 'USD' },
+          },
           frequency: { interval_unit: 'MONTH', interval_count: 1 },
           total_cycles: 0,
           sequence: 1,
