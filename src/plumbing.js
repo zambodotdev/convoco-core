@@ -158,7 +158,7 @@ class LocalSimulatedAdapter {
 
   async speak(meeting, text) {
     const spoken_at = new Date().toISOString();
-    meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
+    meeting.transcript.push({ ts: spoken_at, speaker: agentSpeakerName(meeting), speaker_role: 'agent', text });
     // Rough speaking duration: ~2.5 words per second.
     const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
     return { spoken_at, duration_seconds: duration, timing_ms: { synthesize_ms: 0, inject_ms: 0, cache_hit: false } };
@@ -400,6 +400,18 @@ const SILENCE_MP3_B64 = '//MgxAAAAANIAAAAAExBTUUzLjEwMFVVVVVVVVVVVVVVTEFNRTMuMTA
 
 const capStr = (s, n) => String(s == null ? '' : s).slice(0, n);
 
+/* The name the agent's own spoken lines carry on the transcript:
+ * the full enforced tile ("<label> · Convoco co-host", or the bot
+ * name the vendor diarizes it under), never the bare label — a bare
+ * label equal to a person's name would read as that person speaking
+ * on the receipt (swarm argue 2, B8). Mirrors the server's
+ * AGENT_DISPLAY_SUFFIX. */
+function agentSpeakerName(meeting) {
+  if (meeting.vendor && meeting.vendor.bot_name) return meeting.vendor.bot_name;
+  const label = meeting.cohost_label || meeting.agent_label;
+  return label ? `${label} · Convoco co-host` : 'Convoco co-host';
+}
+
 /* Agent identity backstop (Brennan's order, 2026-12-19): a bot
  * enters a call ONLY under the server-enforced tile shape
  * "<agent's own name> · Convoco co-host", built by the server's
@@ -528,10 +540,59 @@ class RecallPlumbingAdapter {
     return id;
   }
 
-  _roleFor(meeting, name) {
+  /* Role for a speaker on THIS meeting (swarm argue 2, 2026-12-19:
+   * roles bind to the vendor PARTICIPANT ID, never to the display
+   * name alone). Recall participant objects carry { id, name,
+   * is_host }: the first payload flagged is_host binds the host
+   * seat to that id, and the first payload carrying the bot's own
+   * join name binds the agent seat to its id. From then on the id
+   * decides: a guest who renames themselves to the host's exact
+   * name (or the agent's label) keeps their own id and stays a
+   * guest, so their lines can never feed host voice control or the
+   * host-instruction gates, and never land on the receipt as the
+   * agent's words. A payload with NO id at all (older shapes)
+   * falls back to name matching: the vendor's real payloads
+   * always carry an id, and a caller in a real call cannot strip
+   * their own id out of the vendor's diarization, so the name
+   * path is reachable only where the vendor itself offered
+   * nothing stronger. */
+  /* Host-name match: exact host_display_name, or exactly its first
+   * token. Google Meet shortens the host's chat/display name to the
+   * first name ("Brennan" for "Brennan Zambo") and its chat payloads
+   * carry no is_host flag; the host is also already in the call when
+   * the bot joins, so no is_host payload may ever arrive for them.
+   * Live diagnostic 2026-12-19: both of the host's chat commands
+   * reached the core attributed 'guest' and host voice control
+   * never fired. The caller binds the matched id as the host seat
+   * (same first-binder-wins rule as is_host), so a second id
+   * carrying the same name stays a guest. */
+  _isHostName(meeting, name) {
+    const hd = String(meeting.host_display_name || '').trim();
+    if (!hd || !name) return false;
+    if (name === hd) return true;
+    const first = hd.split(/\s+/)[0];
+    return first.length >= 2 && name === first;
+  }
+
+  _roleFor(meeting, name, participant) {
     if (!name) return 'guest';
-    if (meeting.vendor && meeting.vendor.bot_name && name === meeting.vendor.bot_name) return 'agent';
-    if (name === meeting.host_display_name) return 'host';
+    const v = meeting.vendor || (meeting.vendor = {});
+    const ids = v.role_ids || (v.role_ids = { host: null, agent: null });
+    const botName = v.bot_name || null;
+    const pid = participant && (typeof participant.id === 'number' || typeof participant.id === 'string') && String(participant.id) !== '' ? String(participant.id) : null;
+    if (pid) {
+      if (ids.agent && pid === ids.agent) return 'agent';
+      if (ids.host && pid === ids.host) return 'host';
+      if (participant.is_host === true) {
+        if (!ids.host) { ids.host = pid; return 'host'; }
+        return 'guest';
+      }
+      if (botName && name === botName && !ids.agent) { ids.agent = pid; return 'agent'; }
+      if (!ids.host && this._isHostName(meeting, name)) { ids.host = pid; return 'host'; }
+      return 'guest';
+    }
+    if (botName && name === botName) return 'agent';
+    if (this._isHostName(meeting, name)) return 'host';
     const label = meeting.cohost_label || meeting.agent_label;
     if (label && name === label) return 'agent';
     return 'guest';
@@ -758,7 +819,7 @@ class RecallPlumbingAdapter {
   async speak(meeting, text) {
     if (this._isRoomOnly(meeting)) {
       const spoken_at = new Date().toISOString();
-      meeting.transcript.push({ ts: spoken_at, speaker: meeting.cohost_label || meeting.agent_label, speaker_role: 'agent', text });
+      meeting.transcript.push({ ts: spoken_at, speaker: agentSpeakerName(meeting), speaker_role: 'agent', text });
       const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
       return { spoken_at, duration_seconds: duration, timing_ms: { synthesize_ms: 0, inject_ms: 0, cache_hit: false } };
     }
@@ -770,9 +831,18 @@ class RecallPlumbingAdapter {
      * diagnosable from the tool result itself instead of guessed. */
     const chunks = splitSpeakChunks(text);
     if (chunks.length <= 1) {
+      /* Swarm argue 2, B15: re-check the host's cut AFTER synthesis,
+       * before injection. A mute that lands while the line is being
+       * synthesized must kill the audio, not be overridden by it
+       * (the chunked loop already checks per chunk; the single-shot
+       * path checked nothing). */
+      const gen = meeting._voice_gen || 0;
       const t0 = Date.now();
       const audio = await this._synthesize(text);
       const synthesize_ms = Date.now() - t0;
+      if (this._voiceCut(meeting, gen)) {
+        return { spoken_at: new Date().toISOString(), duration_seconds: 0, voice_cut: true, chunks_spoken: 0, chunks_total: 1, timing_ms: { synthesize_ms, inject_ms: 0, cache_hit: !!audio.cache_hit } };
+      }
       const inject_ms = await this._injectAudio(botId, audio.b64);
       return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration, timing_ms: { synthesize_ms, inject_ms, cache_hit: !!audio.cache_hit } };
     }
@@ -984,7 +1054,7 @@ class RecallPlumbingAdapter {
       const startRel = typeof u.start_timestamp === 'number' ? u.start_timestamp : (words[0] && typeof words[0].start_timestamp === 'number' ? words[0].start_timestamp : null);
       if (typeof u.timestamp === 'string' && !Number.isNaN(Date.parse(u.timestamp))) ts = u.timestamp;
       else if (startRel !== null && meeting.started_at && !Number.isNaN(Date.parse(meeting.started_at))) ts = new Date(Date.parse(meeting.started_at) + startRel * 1000).toISOString();
-      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name), text });
+      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name, u.participant), text });
       added++;
     }
     return added;
@@ -1114,7 +1184,7 @@ class RecallPlumbingAdapter {
       if (!text) return { applied: false };
       const name = capStr(participant.name || 'Participant', 200);
       meeting.partial_lines = meeting.partial_lines || [];
-      const line = { ts, speaker: name, speaker_role: this._roleFor(meeting, name), text, provisional: true };
+      const line = { ts, speaker: name, speaker_role: this._roleFor(meeting, name, participant), text, provisional: true };
       const at = meeting.partial_lines.findIndex((l) => l.speaker === name);
       if (at >= 0) meeting.partial_lines[at] = line; else meeting.partial_lines.push(line);
       while (meeting.partial_lines.length > 12) meeting.partial_lines.shift();
@@ -1126,7 +1196,7 @@ class RecallPlumbingAdapter {
       const text = capStr(words.map((w) => (w && w.text) || '').join(' ').replace(/\s+/g, ' ').trim(), 4000);
       if (!text) return { applied: false };
       const name = capStr(participant.name || 'Participant', 200);
-      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name), text });
+      meeting.transcript.push({ ts, speaker: name, speaker_role: this._roleFor(meeting, name, participant), text });
       if (meeting.partial_lines) meeting.partial_lines = meeting.partial_lines.filter((l) => l.speaker !== name);
       return { applied: true };
     }
@@ -1137,7 +1207,7 @@ class RecallPlumbingAdapter {
         meeting.events.push({ ts, type: 'participant_joined', name });
         if (!(meeting.participants || []).some((p) => p.name === name)) {
           meeting.participants = meeting.participants || [];
-          meeting.participants.push({ name, role: this._roleFor(meeting, name) });
+          meeting.participants.push({ name, role: this._roleFor(meeting, name, d.participant), participant_id: d.participant && d.participant.id != null ? String(d.participant.id) : null });
         }
       } else {
         meeting.events.push({ ts, type: 'participant_left', name });
@@ -1151,7 +1221,7 @@ class RecallPlumbingAdapter {
       const text = capStr(inner.text || d.text || d.message || '', 4000);
       if (!text) return { applied: false };
       const name = capStr((d.participant && d.participant.name) || '', 200);
-      meeting.events.push({ ts, type: 'chat_message', from_role: this._roleFor(meeting, name), from: name, text });
+      meeting.events.push({ ts, type: 'chat_message', from_role: this._roleFor(meeting, name, d.participant), from: name, text });
       return { applied: true };
     }
     return { applied: false };
