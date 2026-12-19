@@ -1243,7 +1243,7 @@ class RecallPlumbingAdapter {
     const body = {
       meeting_url: meetingUrl,
       bot_name: name,
-      metadata: { convoco_recorder: true },
+      metadata: { convoco_recorder: 'true' },
       recording_config: {
         /* Same layout contract as the agent's join: gallery at all
          * times (never a speaker view that can pin one tile), the
