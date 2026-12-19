@@ -500,6 +500,13 @@ class RecallPlumbingAdapter {
     this.zoomZakUrl = cfg.zoomZakUrl || '';
     this.joinTimeoutMs = cfg.joinTimeoutMs || 270000; // pack: waiting_room_timeout is 5 minutes
     this.harvestTimeoutMs = cfg.harvestTimeoutMs || 60000;
+    /* Separate-artifact harvest window + cadence (see
+     * _harvestSeparateVideos): the per-participant webcam parts
+     * process minutes behind the screenshare part on the vendor's
+     * clock, so the window is generous and the poller exits on a
+     * STABLE part set, never on the first non-empty one. */
+    this.separateHarvestTimeoutMs = cfg.separateHarvestTimeoutMs || 180000;
+    this.separateHarvestPollMs = cfg.separateHarvestPollMs || 5000;
     this.ttsProvider = cfg.ttsProvider || '';
     this.ttsApiKey = cfg['tts' + 'ApiKey'] || '';
     this.ttsModel = cfg.ttsModel || 'aura-2-thalia-en';
@@ -1094,55 +1101,109 @@ class RecallPlumbingAdapter {
     return { ended_at };
   }
 
+  /* One separate-artifact sweep: the list endpoint returns one
+   * object per artifact stream; each object's data.download_url
+   * serves a JSON index of parts, and each part carries its own
+   * download_url plus a type of "webcam" | "screenshare". */
+  async _fetchSeparateParts(recordingId) {
+    const list = await this._req('GET', `/api/v1/video_separate?recording_id=${encodeURIComponent(recordingId)}`);
+    const items = Array.isArray(list) ? list : (list && Array.isArray(list.results) ? list.results : []);
+    const parts = [];
+    for (const item of items) {
+      const indexUrl = item && item.data && item.data.download_url;
+      if (!indexUrl) continue;
+      const res = await this._fetch(indexUrl);
+      if (!res.ok) continue;
+      const idx = await res.json().catch(() => null);
+      const rows = Array.isArray(idx) ? idx : (idx && Array.isArray(idx.results) ? idx.results : []);
+      for (const p of rows) {
+        if (!p || !p.download_url) continue;
+        parts.push({
+          type: typeof p.type === 'string' ? p.type : 'unknown',
+          participant: capStr((p.participant && p.participant.name) || '', 200) || null,
+          start_timestamp: typeof p.start_timestamp === 'number' ? p.start_timestamp : null,
+          duration: typeof p.duration === 'number' ? p.duration : null,
+          download_url: p.download_url,
+        });
+      }
+    }
+    return parts;
+  }
+
   /* Separate-artifact harvest (Recall's async separate-videos
    * guide): because join() requests video_separate_mp4, a finished
    * recording also yields per-participant videos and a dedicated
-   * Screen Share Video. The list endpoint returns one object per
-   * artifact stream; each object's data.download_url serves a JSON
-   * index of parts, and each part carries its own download_url plus
-   * a type of "webcam" | "screenshare". The screenshare part is
-   * stored as meeting.vendor.screen_share_download_url — the share
-   * as its own artifact, alongside the mixed MP4 — and every part
-   * found is listed on meeting.vendor.video_separate. Best-effort
-   * like the rest of the harvest: the artifacts process on their
-   * own clock, so this polls briefly and never fails the end. */
+   * Screen Share Video. The screenshare part is stored as
+   * meeting.vendor.screen_share_download_url — the share as its own
+   * artifact, alongside the mixed MP4 — and every part found is
+   * listed on meeting.vendor.video_separate.
+   *
+   * The parts process on their own clocks, and NOT together: the
+   * screenshare part lands fast, the per-participant webcam parts
+   * minutes later. The first version of this harvest returned on
+   * the FIRST non-empty poll inside a 30s cap, so a finished
+   * meeting's stored set could be the screenshare alone, forever —
+   * that is exactly what run 5 of the voice-control proof stored
+   * (2026-12-19), and no route could repair it after the fact.
+   * This poller therefore exits only when the part set is STABLE
+   * (the same signature across consecutive polls) AND nothing is
+   * still owed: while the meeting had camera participants (every
+   * live-call meeting does — the agent's own tile included), a
+   * screenshare-only set is never treated as the finished set.
+   * The total window is bounded (separateHarvestTimeoutMs); a set
+   * that reaches the deadline still owing parts is stored with
+   * video_separate_complete=false, and the re-harvest route
+   * (reharvestSeparateVideos) finishes the job later. Best-effort
+   * like the rest of the harvest: it never fails the end. */
   async _harvestSeparateVideos(meeting) {
-    const recordingId = meeting.vendor && meeting.vendor.recording_id;
-    if (!recordingId) return;
-    const deadline = Date.now() + Math.min(this.harvestTimeoutMs, 30000);
+    const v = meeting && meeting.vendor;
+    const recordingId = v && v.recording_id;
+    if (!recordingId) return { ok: false, complete: false, reason: 'no_recording_id', parts: (v && v.video_separate) || [] };
+    if (!this.configured) return { ok: false, complete: false, reason: 'adapter_unconfigured', parts: v.video_separate || [] };
+    const deadline = Date.now() + this.separateHarvestTimeoutMs;
+    const cameraOwed = Array.isArray(meeting.participants) && meeting.participants.length > 0;
+    let lastSig = null;
+    let stablePolls = 0;
+    let errorPolls = 0;
+    let parts = Array.isArray(v.video_separate) ? v.video_separate : [];
+    let sawAny = parts.length > 0;
     for (;;) {
-      try {
-        const list = await this._req('GET', `/api/v1/video_separate?recording_id=${encodeURIComponent(recordingId)}`);
-        const items = Array.isArray(list) ? list : (list && Array.isArray(list.results) ? list.results : []);
-        const parts = [];
-        for (const item of items) {
-          const indexUrl = item && item.data && item.data.download_url;
-          if (!indexUrl) continue;
-          const res = await this._fetch(indexUrl);
-          if (!res.ok) continue;
-          const idx = await res.json().catch(() => null);
-          const rows = Array.isArray(idx) ? idx : (idx && Array.isArray(idx.results) ? idx.results : []);
-          for (const p of rows) {
-            if (!p || !p.download_url) continue;
-            parts.push({
-              type: typeof p.type === 'string' ? p.type : 'unknown',
-              participant: capStr((p.participant && p.participant.name) || '', 200) || null,
-              start_timestamp: typeof p.start_timestamp === 'number' ? p.start_timestamp : null,
-              duration: typeof p.duration === 'number' ? p.duration : null,
-              download_url: p.download_url,
-            });
-          }
+      let fresh = null;
+      try { fresh = await this._fetchSeparateParts(recordingId); errorPolls = 0; }
+      catch (_) { errorPolls += 1; /* best-effort; the leave already happened */ }
+      if (fresh && fresh.length) {
+        sawAny = true;
+        parts = fresh;
+        v.video_separate = parts;
+        const share = parts.find((p) => p.type === 'screenshare');
+        if (share) v.screen_share_download_url = share.download_url;
+        const sig = parts.map((p) => `${p.type}|${p.participant || ''}|${p.download_url}`).sort().join(';;');
+        if (sig === lastSig) stablePolls += 1; else { lastSig = sig; stablePolls = 0; }
+        const hasWebcam = parts.some((p) => p.type === 'webcam');
+        if (stablePolls >= 2 && (hasWebcam || !cameraOwed)) {
+          v.video_separate_complete = true;
+          return { ok: true, complete: true, parts };
         }
-        if (parts.length) {
-          meeting.vendor.video_separate = parts;
-          const share = parts.find((p) => p.type === 'screenshare');
-          if (share) meeting.vendor.screen_share_download_url = share.download_url;
-          return;
-        }
-      } catch (_) { /* best-effort; the leave already happened */ }
-      if (Date.now() > deadline) return;
-      await sleep(3000);
+      }
+      /* A vendor that errors on every poll is down, not slow: stop
+       * early rather than hold the meeting's end for the full
+       * window. Whatever was already stored stays stored. */
+      if (errorPolls >= 3) break;
+      if (Date.now() >= deadline) break;
+      await sleep(this.separateHarvestPollMs);
     }
+    if (sawAny) v.video_separate_complete = false;
+    return { ok: sawAny, complete: false, parts };
+  }
+
+  /* Re-harvest an EXISTING meeting's separate artifacts (route:
+   * POST /api/v1/rooms/{id}/meetings/{meeting_id}/reharvest). The
+   * end-of-meeting harvest is bounded by its window; parts the
+   * vendor finished after it closed are only reachable by asking
+   * again, which is what this does — the same stability poller,
+   * run against the meeting's stored recording id. */
+  async reharvestSeparateVideos(meeting) {
+    return this._harvestSeparateVideos(meeting);
   }
 
   async pollTranscript(meeting, cursor) {

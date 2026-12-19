@@ -70,6 +70,8 @@ function configure(env) {
     ['ingest' + 'Secret']: PLUMBING_INGEST_SECRET,
     botVariant: env.RECALL_BOT_VARIANT,
     joinTimeoutMs: env.RECALL_JOIN_TIMEOUT_MS ? parseInt(env.RECALL_JOIN_TIMEOUT_MS, 10) : undefined,
+    separateHarvestTimeoutMs: env.RECALL_SEPARATE_HARVEST_MS ? parseInt(env.RECALL_SEPARATE_HARVEST_MS, 10) : undefined,
+    separateHarvestPollMs: env.RECALL_SEPARATE_POLL_MS ? parseInt(env.RECALL_SEPARATE_POLL_MS, 10) : undefined,
     ttsProvider: env.PLUMBING_TTS_PROVIDER || '',
     ['tts' + 'ApiKey']: env.DEEPGRAM_API_KEY || '',
     zoomUserEmail: env.RECALL_ZOOM_USER_EMAIL || '',
@@ -4737,9 +4739,43 @@ document.getElementById('dc-who').addEventListener('click', async () => {
               transcript_download_url: mm.vendor.transcript_download_url || null,
               screen_share_download_url: mm.vendor.screen_share_download_url || null,
               video_separate: mm.vendor.video_separate || null,
+              video_separate_complete: typeof mm.vendor.video_separate_complete === 'boolean' ? mm.vendor.video_separate_complete : null,
             } : null,
           }));
         return send(res, 200, { room_id: room.room_id, meetings });
+      }
+      if (req.method === 'POST' && rest.startsWith('meetings/') && rest.endsWith('/reharvest')) {
+        // Re-harvest a finished meeting's separate video artifacts
+        // (2026-12-19, clip-source recovery): the end-of-meeting
+        // harvest is bounded by its window, and the vendor finishes
+        // the per-participant webcam parts on its own slower clock,
+        // so a meeting can be stored with a partial set (run 5 of
+        // the voice-control proof stored the screenshare alone).
+        // This route asks the vendor again through the core — the
+        // only place the vendor key exists — and stores the settled
+        // set. Auth: the room's host key (hostGate, throttled) or
+        // the deployment ingest secret in ?k= (the operator path,
+        // same credential as the realtime ingest route; checked
+        // before the meeting lookup, as there).
+        const midParam = rest.slice('meetings/'.length, -'/reharvest'.length);
+        const ingestOk = !!PLUMBING_INGEST_SECRET && url.searchParams.get('k') === PLUMBING_INGEST_SECRET;
+        if (!ingestOk && !hostGate(req, res, room)) return;
+        const m = store.meetings.get(midParam);
+        if (!m || m.room_id !== room.room_id) return send(res, 404, { error: 'meeting_not_found' });
+        if (typeof plumbing.reharvestSeparateVideos !== 'function') return send(res, 404, { error: 'not_supported', detail: 'This plumbing adapter does not harvest separate videos.' });
+        const out = await plumb(() => plumbing.reharvestSeparateVideos(m));
+        if (out.err) return send(res, 502, out.err);
+        store.save();
+        const r = out.res || {};
+        if (!r.ok && r.reason === 'no_recording_id') return send(res, 409, { error: 'no_recording', detail: 'This meeting has no vendor recording to re-harvest.' });
+        if (!r.ok && r.reason === 'adapter_unconfigured') return send(res, 503, { error: 'adapter_unconfigured', detail: 'The vendor plumbing is not configured on this deployment.' });
+        return send(res, 200, {
+          meeting_id: m.meeting_id,
+          recording_id: (m.vendor && m.vendor.recording_id) || null,
+          video_separate: (m.vendor && m.vendor.video_separate) || null,
+          video_separate_complete: typeof (m.vendor && m.vendor.video_separate_complete) === 'boolean' ? m.vendor.video_separate_complete : null,
+          screen_share_download_url: (m.vendor && m.vendor.screen_share_download_url) || null,
+        });
       }
       if (req.method === 'GET' && rest === 'plan-summary') {
         // FO-N2 (elite swarm, 2026-12-18): the public plan summary the
