@@ -470,8 +470,14 @@ class RecallPlumbingAdapter {
          * which is the whole conversational delay. Low-latency mode
          * is English-only per the same guide; conversation speed is
          * the product requirement, and the post-call harvest still
-         * supplies the async transcript for the record. */
-        transcript: { provider: { recallai_streaming: { mode: 'prioritize_low_latency' } } },
+         * supplies the async transcript for the record.
+         * language_code MUST be pinned to 'en' alongside the mode:
+         * Recall's Create Bot 400s otherwise ("language_code other
+         * than english is not supported in low latency mode") —
+         * proven live 2026-12-19 on the speak-latency run's first
+         * join attempt, which the vendor refused before the bot ever
+         * reached the call. */
+        transcript: { provider: { recallai_streaming: { mode: 'prioritize_low_latency', language_code: 'en' } } },
         realtime_endpoints: endpoints,
         /* Recall EXCLUDES the bot's own audio from the call recording
          * unless this is set (their "Include meeting agents in
