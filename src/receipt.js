@@ -215,7 +215,11 @@ const DEFAULT_TOOL_VERSION = '1.0'; // the agent-surface version; server passes 
  * itself executed the roster change and logged it — the AER-1 receipt
  * for one commits to the event, with the same EXECUTED BY CONVOCO
  * provenance, and never attributes a tool call to an agent that did not
- * make one. */
+ * make one. The host voice-control events (agent_muted, agent_unmuted)
+ * are the same class: the host instructed them, Convoco's service
+ * enforced them (it cut the audio and holds the muted gate), and their
+ * entries commit to the host's line exactly like the other
+ * host-evidenced entries. */
 const ACTION_TO_TOOL = {
   joined: 'join_meeting',
   spoke: 'speak',
@@ -232,6 +236,8 @@ const ACTION_TO_TOOL = {
   wrap_submitted: 'submit_wrap',
   wrap_revised: 'submit_wrap',
   action_item_closed: 'close_action_item',
+  agent_muted: 'agent_muted',
+  agent_unmuted: 'agent_unmuted',
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));

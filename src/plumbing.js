@@ -16,6 +16,11 @@
  *   probe(platform)            -> { ok, platform, detail }
  *   join(meeting, displayName) -> { status: 'joined'|'waiting_room'|'blocked', reason? }
  *   speak(meeting, text)       -> { spoken_at, duration_seconds }
+ *   stopSpeaking(meeting)      -> { stopped: true }   (host voice
+ *                                          control: cut the audio the
+ *                                          bot is playing RIGHT NOW;
+ *                                          the server calls this the
+ *                                          moment a host mute lands)
  *   share(meeting, source)     -> { shared: true }
  *   postChat(meeting, text)    -> { posted_at }
  *   pullUp(meeting, url)       -> { shown: true }
@@ -129,6 +134,7 @@ class LocalSimulatedAdapter {
   }
 
   async join(meeting, displayName) {
+    assertAgentTile(displayName);
     // Simulated call: the host is present; expected guests are "in the call"
     // once admitted via admit_guest. No waiting room / block in the local sim.
     // The host seat is SYNTHETIC (swarm D7): the join inserts it so
@@ -156,6 +162,17 @@ class LocalSimulatedAdapter {
     // Rough speaking duration: ~2.5 words per second.
     const duration = Math.max(1, Math.round(String(text).split(/\s+/).length / 2.5));
     return { spoken_at, duration_seconds: duration, timing_ms: { synthesize_ms: 0, inject_ms: 0, cache_hit: false } };
+  }
+
+  /* Host voice control: the sim's speech is instantaneous, so the
+   * cut is a record, not an interruption — the stamp is what the
+   * server's tests read to prove the cut was issued. The voice
+   * generation still bumps: a chunked speak loop anywhere reads it
+   * as "everything queued is dead". */
+  async stopSpeaking(meeting) {
+    meeting._voice_gen = (meeting._voice_gen || 0) + 1;
+    meeting.voice_cut_at = new Date().toISOString();
+    return { stopped: true };
   }
 
   async share(meeting, _source) { return { shared: true }; }
@@ -255,6 +272,125 @@ function ttsCachePut(key, val) {
   while (TTS_CACHE.size > TTS_CACHE_MAX) TTS_CACHE.delete(TTS_CACHE.keys().next().value);
 }
 
+/* Chunked synthesis (chunked-speak lane, 2026-12-19). The speak
+ * latency lane (§5 of speak-latency-1219.md) measured the remaining
+ * conversational gap: the adapter synthesized the WHOLE utterance
+ * before injecting any of it, and Deepgram whole-utterance synthesis
+ * runs ≈0.36–0.53× the reply's spoken duration — 6,474ms of silence
+ * before a 12.2s reply's first word, 4.98–8.23s question → first
+ * word across the run. The fix is a pipeline, not a faster call:
+ * split the utterance at sentence boundaries, synthesize and inject
+ * sentence one immediately, and synthesize each following sentence
+ * WHILE the previous one plays, injecting it just as the previous
+ * chunk's audio ends.
+ *
+ * Why the pacing is time-based, and why the seam exists: Recall's
+ * output_audio has no queue and no "finished" signal — a clip
+ * submitted while another plays MIXES with it (the 2026-12-18
+ * proof-clip overlap: two speaks 6.15s apart against a 9.3s first
+ * clip overlapped by exactly duration − gap, 2.85s). So a chunk may
+ * only be injected once the previous chunk's audio has ended, and
+ * the end is predicted from the measured mp3 duration plus the
+ * acceptance stamp. The injection POST itself takes ~0.4s
+ * (inject_ms, measured live), so the POST is started one inject
+ * early — timed to ACCEPT as the previous chunk ends — plus
+ * SPEAK_SEAM_MS of safety against acceptance→playout lag variance
+ * (live-measured 0.16–0.89s, §5). The seam is a named constant, not
+ * a magic number: the live timed run measures every boundary at
+ * word level, and if a boundary ever overlaps, the seam is the one
+ * number that grows.
+ *
+ * The host's cut stays absolute over the pipeline: stopSpeaking
+ * bumps meeting._voice_gen (and a mute sets meeting.voice_muted);
+ * the chunk loop re-reads both before every injection and during
+ * its pacing sleeps (150ms slices), so a cut kills every queued
+ * chunk and nothing already cut is resurrected by a late chunk.
+ * The vendor DELETE still silences the clip playing right now; the
+ * generation check silences the ones that have not played yet.
+ *
+ * One speak call stays one logical utterance: the server logs the
+ * full text once and the receipt entry is the tool call, exactly as
+ * before; chunking is an audio-delivery detail inside the adapter.
+ * The disclosure script is chunked like any long line and still
+ * lands on the receipt verbatim, as one entry. */
+const SPEAK_SEAM_MS = 300;
+const SPEAK_CHUNK_MAX = 6;
+const SPEAK_FIRST_CHUNK_WORDS = 18;
+const SPEAK_CHUNK_WORDS = 40;
+
+function splitSpeakSentences(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return [];
+  const parts = [];
+  let start = 0;
+  const re = /[.!?]+["'")\]]*\s+/g;
+  let m;
+  while ((m = re.exec(t)) !== null) {
+    const end = m.index + m[0].length;
+    const head = t.slice(start, end).trim();
+    const next = t[end] || '';
+    /* A boundary needs a following capital/digit/quote (a new
+     * sentence), and the fragment must not end in an initialism
+     * ("U.S."). Decimals and dotted names never match at all: their
+     * periods are not followed by whitespace. */
+    if (/[A-Z0-9"“'(]/.test(next) && !/(?:^|\s)(?:[A-Za-z]\.)+$/.test(head)) {
+      parts.push(head);
+      start = end;
+    }
+  }
+  const tail = t.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts.length ? parts : [t];
+}
+
+function capChunkWords(sentence, maxWords, out) {
+  let rest = sentence;
+  for (;;) {
+    const ws = rest.split(/\s+/);
+    if (ws.length <= maxWords) { out.push(rest); return; }
+    let cut = -1;
+    for (let i = Math.min(maxWords, ws.length - 1); i >= Math.floor(maxWords / 2); i--) {
+      if (/[,;:]$/.test(ws[i - 1])) { cut = i; break; }
+    }
+    if (cut < 0) cut = maxWords;
+    out.push(ws.slice(0, cut).join(' '));
+    rest = ws.slice(cut).join(' ');
+  }
+}
+
+function splitSpeakChunks(text) {
+  const sentences = splitSpeakSentences(text);
+  if (!sentences.length) return sentences;
+  /* The caps apply to a lone sentence too: a long run-on with no
+   * terminator is still chunked at its clause boundaries, or it
+   * would take the whole-utterance synthesis delay this lane
+   * exists to remove. A short single sentence passes through
+   * whole and keeps the legacy one-injection path. */
+  const out = [];
+  sentences.forEach((s, i) => capChunkWords(s, i === 0 ? SPEAK_FIRST_CHUNK_WORDS : SPEAK_CHUNK_WORDS, out));
+  /* Merge fragments: a chunk under 4 words rides with the next one
+   * (never merge chunk 0 away — its shortness is the fast start),
+   * and a tiny final chunk rides with the previous one. */
+  for (let i = 1; i < out.length - 1; i++) {
+    if (out[i].split(/\s+/).length < 4) { out[i + 1] = `${out[i]} ${out[i + 1]}`; out.splice(i, 1); i--; }
+  }
+  if (out.length > 1 && out[out.length - 1].split(/\s+/).length < 4) {
+    const last = out.pop();
+    out[out.length - 1] = `${out[out.length - 1]} ${last}`;
+  }
+  /* Cap the chunk count by merging the smallest adjacent pair. */
+  while (out.length > SPEAK_CHUNK_MAX) {
+    let at = 1; let best = Infinity;
+    for (let i = 0; i < out.length - 1; i++) {
+      const n = out[i].split(/\s+/).length + out[i + 1].split(/\s+/).length;
+      if (n < best) { best = n; at = i; }
+    }
+    out[at] = `${out[at]} ${out[at + 1]}`;
+    out.splice(at + 1, 1);
+  }
+  return out;
+}
+
 /* A 0.31s silent mp3. Recall requires an automatic_audio_output config
  * at Create Bot before the Output Audio endpoint will accept speech;
  * this clip is that config's payload (their docs recommend exactly
@@ -263,6 +399,21 @@ function ttsCachePut(key, val) {
 const SILENCE_MP3_B64 = '//MgxAAAAANIAAAAAExBTUUzLjEwMFVVVVVVVVVVVVVVTEFNRTMuMTAwVVVVVVVVVVVVVf/zIsQnAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVVV//MgxE8AAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVVVf/zIMR2AAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVUxBTUUzLjEwMFVVVVVVVVVVVVX/8yDEnQAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVMQU1FMy4xMDBVVVVVVVVVVVVV//MixMQAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTMuMTAwVVVVVVVVVVVVVVX/8yDE2AAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//MgxNgAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zIMTYAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yLE1wAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVf/zIMTYAAADSAAAAABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/8yDE2AAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
 
 const capStr = (s, n) => String(s == null ? '' : s).slice(0, n);
+
+/* Agent identity backstop (Brennan's order, 2026-12-19): a bot
+ * enters a call ONLY under the server-enforced tile shape
+ * "<agent's own name> · Convoco co-host", built by the server's
+ * agentDisplayName (server.js) — never under the host's name, never
+ * bare, never generic. Every adapter's join asserts the shape and
+ * throws before any bot exists, so no future call site can put an
+ * unlabeled or host-named bot into a call by mistake. */
+const AGENT_TILE_SUFFIX = ' · Convoco co-host';
+function assertAgentTile(displayName) {
+  const s = String(displayName || '');
+  if (!s.endsWith(AGENT_TILE_SUFFIX) || !s.slice(0, -AGENT_TILE_SUFFIX.length).trim()) {
+    throw new Error(`Refused: the agent joins labeled as the agent ("<name>${AGENT_TILE_SUFFIX}"), never under another name. Got: ${s || '(empty)'}`);
+  }
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function b64FromBytes(bytes) {
@@ -340,6 +491,9 @@ class RecallPlumbingAdapter {
     this.ttsProvider = cfg.ttsProvider || '';
     this.ttsApiKey = cfg['tts' + 'ApiKey'] || '';
     this.ttsModel = cfg.ttsModel || 'aura-2-thalia-en';
+    /* Chunked-speak pacing seam (see SPEAK_SEAM_MS): overridable
+     * per deployment/test, defaulting to the measured-safe value. */
+    this.chunkSeamMs = typeof cfg.chunkSeamMs === 'number' ? cfg.chunkSeamMs : SPEAK_SEAM_MS;
     this.synthesize = typeof cfg.synthesize === 'function' ? cfg.synthesize : null;
     this.fetchImpl = typeof cfg.fetchImpl === 'function' ? cfg.fetchImpl : null;
   }
@@ -411,6 +565,7 @@ class RecallPlumbingAdapter {
   }
 
   async join(meeting, displayName) {
+    assertAgentTile(displayName);
     const platform = meeting.platform || platformFromUrl(meeting.join_url);
     if (!platform) throw new Error(`Cannot determine the meeting platform from ${meeting.join_url || 'the join URL'}.`);
     if (!LIVE_CALL_PLATFORMS.includes(platform)) {
@@ -579,6 +734,27 @@ class RecallPlumbingAdapter {
     return { b64: out.b64, duration: out.duration, cache_hit: false };
   }
 
+  async _synthesizeTimed(text) {
+    const t = Date.now();
+    const a = await this._synthesize(text);
+    return { ...a, synthesize_ms: Date.now() - t };
+  }
+
+  async _injectAudio(botId, b64) {
+    const t = Date.now();
+    await this._req('POST', `/api/v1/bot/${botId}/output_audio/`, { kind: 'mp3', b64_data: b64 });
+    return Date.now() - t;
+  }
+
+  /* The host's cut, read by the chunk loop: the muted state, or a
+   * voice generation newer than the one this speak started under
+   * (stopSpeaking bumps it — including the partial-triggered cut,
+   * which sets no state). Either one means every queued chunk of
+   * this utterance is dead. */
+  _voiceCut(meeting, gen) {
+    return !!meeting.voice_muted || (meeting._voice_gen || 0) !== gen;
+  }
+
   async speak(meeting, text) {
     if (this._isRoomOnly(meeting)) {
       const spoken_at = new Date().toISOString();
@@ -592,13 +768,106 @@ class RecallPlumbingAdapter {
      * carries the measured split of the path Convoco owns —
      * synthesis vs vendor injection acceptance — so a slow turn is
      * diagnosable from the tool result itself instead of guessed. */
-    const t0 = Date.now();
-    const audio = await this._synthesize(text);
-    const synthesize_ms = Date.now() - t0;
-    const t1 = Date.now();
-    await this._req('POST', `/api/v1/bot/${botId}/output_audio/`, { kind: 'mp3', b64_data: audio.b64 });
-    const inject_ms = Date.now() - t1;
-    return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration, timing_ms: { synthesize_ms, inject_ms, cache_hit: !!audio.cache_hit } };
+    const chunks = splitSpeakChunks(text);
+    if (chunks.length <= 1) {
+      const t0 = Date.now();
+      const audio = await this._synthesize(text);
+      const synthesize_ms = Date.now() - t0;
+      const inject_ms = await this._injectAudio(botId, audio.b64);
+      return { spoken_at: new Date().toISOString(), duration_seconds: audio.duration, timing_ms: { synthesize_ms, inject_ms, cache_hit: !!audio.cache_hit } };
+    }
+    return this._speakChunked(meeting, botId, chunks);
+  }
+
+  /* Chunked speak (see the splitSpeakChunks block comment for the
+   * design and the overlap evidence): sentence one synthesizes and
+   * injects immediately; every later sentence synthesizes during
+   * the previous chunk's playback and injects as that chunk ends.
+   * Returns after the LAST chunk is injected; duration_seconds is
+   * the span from the first acceptance to the last chunk's nominal
+   * end, so spoken_at + duration_seconds stays the agent's "when
+   * may I speak again" line, exactly as the single-shot path. */
+  async _speakChunked(meeting, botId, chunks) {
+    const gen = meeting._voice_gen || 0;
+    const tDispatch = Date.now();
+    const per = [];
+    let spokenAt = null;
+    let firstAudioMs = null;
+    let prevAccept = 0;
+    let prevDurationMs = 0;
+    let prevInjectMs = 0;
+    let cut = false;
+    let synthNext = this._synthesizeTimed(chunks[0]);
+    synthNext.catch(() => { /* surfaced when awaited; tapped so an abort never floats a rejection */ });
+    for (let i = 0; i < chunks.length; i++) {
+      const s = await synthNext;
+      if (i + 1 < chunks.length) {
+        synthNext = this._synthesizeTimed(chunks[i + 1]);
+        synthNext.catch(() => { /* same tap as above */ });
+      }
+      if (this._voiceCut(meeting, gen)) { cut = true; break; }
+      if (i > 0) {
+        /* Pace: start the POST one inject early against the
+         * previous chunk's predicted end, plus the seam. Slept in
+         * 150ms slices so a host cut aborts the queue promptly
+         * instead of at the boundary. */
+        const target = prevAccept + prevDurationMs - prevInjectMs + this.chunkSeamMs;
+        for (;;) {
+          if (this._voiceCut(meeting, gen)) { cut = true; break; }
+          const wait = target - Date.now();
+          if (wait <= 0) break;
+          await sleep(Math.min(wait, 150));
+        }
+        if (cut) break;
+      }
+      const injectMs = await this._injectAudio(botId, s.b64);
+      const accept = Date.now();
+      if (i === 0) { spokenAt = accept; firstAudioMs = accept - tDispatch; }
+      per.push({ chars: chunks[i].length, synthesize_ms: s.synthesize_ms, inject_ms: injectMs, cache_hit: !!s.cache_hit, duration_seconds: s.duration });
+      prevAccept = accept;
+      prevDurationMs = Math.round(s.duration * 1000);
+      prevInjectMs = injectMs;
+    }
+    const timing_ms = {
+      synthesize_ms: per.reduce((a, c) => a + c.synthesize_ms, 0),
+      inject_ms: per.reduce((a, c) => a + c.inject_ms, 0),
+      cache_hit: per.length > 0 && per.every((c) => c.cache_hit),
+      chunked: true,
+      first_audio_ms: firstAudioMs,
+      chunks: per,
+    };
+    const span = per.length ? Math.round(((prevAccept + prevDurationMs) - spokenAt) / 100) / 10 : 0;
+    const out = { spoken_at: new Date(spokenAt || tDispatch).toISOString(), duration_seconds: span, timing_ms };
+    if (cut) { out.voice_cut = true; out.chunks_spoken = per.length; out.chunks_total = chunks.length; }
+    return out;
+  }
+
+  /* Host voice control — the cut. Recall's documented stop for the
+   * Output Audio path is DELETE /bot/{id}/output_audio/ (their API
+   * reference's bot_output_audio_destroy operation, HTTP 204; the
+   * operation indexes describe it as "Stop a bot's audio output").
+   * It stops the audio the bot is currently playing into the call;
+   * it does not touch the bot's seat, its screenshare, or the
+   * recording. The server calls this the moment a host mute command
+   * lands (final transcript line, host chat, or a matching partial),
+   * so the agent stops mid-sentence instead of finishing its line.
+   * There is no queue to drain on this path: Convoco sends one clip
+   * per speak call, and a speak issued after the cut is a fresh
+   * POST the server's muted gate refuses before it ever gets here. */
+  async stopSpeaking(meeting) {
+    /* Bump the voice generation FIRST: a chunked speak in flight
+     * reads it between chunks and in its pacing slices, so the
+     * queued chunks die even if the vendor cut below is slow. */
+    meeting._voice_gen = (meeting._voice_gen || 0) + 1;
+    if (this._isRoomOnly(meeting)) {
+      meeting.voice_cut_at = new Date().toISOString();
+      return { stopped: true };
+    }
+    this._needConfig();
+    const botId = this._botId(meeting);
+    await this._req('DELETE', `/api/v1/bot/${botId}/output_audio/`);
+    meeting.voice_cut_at = new Date().toISOString();
+    return { stopped: true };
   }
 
   async _outputMedia(meeting, url, source = 'screenshare') {
@@ -898,4 +1167,4 @@ function createPlumbingAdapter(cfg = {}) {
   return new LocalSimulatedAdapter();
 }
 
-module.exports = { LocalSimulatedAdapter, RecallPlumbingAdapter, createPlumbingAdapter, platformFromUrl, platformLabel, isKnownPlatform, KNOWN_PLATFORMS, LIVE_CALL_PLATFORMS, PLATFORM_LABELS, SUPPORTED_PLATFORMS, mp3DurationSeconds };
+module.exports = { LocalSimulatedAdapter, RecallPlumbingAdapter, createPlumbingAdapter, platformFromUrl, platformLabel, isKnownPlatform, KNOWN_PLATFORMS, LIVE_CALL_PLATFORMS, PLATFORM_LABELS, SUPPORTED_PLATFORMS, mp3DurationSeconds, splitSpeakChunks, splitSpeakSentences };
