@@ -87,10 +87,17 @@ PLUMBING_TTS_PROVIDER = "deepgram"
 ALLOW_SIMULATE = "0"
 ALLOW_TEST_PAYMENTS = "0"
 PAYPAL_PLAN_ID = "P-5U4875009P1733714NMSHSZY"
-# Billing architecture: "subscriptions" is the live flow. Cutover to
-# the vault-then-subscribe rebuild = set this to "vault" (plus the
-# RENEWALS_SECRET secret below) — see hidden_files/vault-rebuild.md.
-PAYPAL_BILLING_MODE = "subscriptions"
+# Billing architecture: "vault" is the live flow (flipped 2026-12-19,
+# Brennan's order: one-tap pay, code-only cutover — see
+# hidden_files/vault-flip-1219.md). The vault-then-subscribe rebuild:
+# first payment is a one-time order, the method is vaulted, renewals
+# are merchant-initiated charges by the core (RENEWALS_SECRET secret
+# below gates the sweep door). "subscriptions" remains the code-level
+# fallback: revert this one line to restore the Subscriptions-API
+# flow. Apple Pay domain registration inside PayPal is parked by
+# Brennan's order; the sheet renders that rail only when PayPal
+# reports it eligible. See hidden_files/vault-rebuild.md.
+PAYPAL_BILLING_MODE = "vault"
 # RENEWALS_SECRET is a secret, not a var: wrangler secret put RENEWALS_SECRET
 # x402 facilitator default (2026-12-18, x402-facilitator.md): PayAI,
 # keyless public lane for Base mainnet x402 v1 exact. A public URL, so
