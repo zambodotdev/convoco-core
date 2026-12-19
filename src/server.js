@@ -2260,15 +2260,28 @@ function vaultOrderBody(room, rail) {
         stored_credential: { payment_initiator: 'CUSTOMER', payment_type: 'RECURRING', usage: 'FIRST' },
       },
     };
-  } else {
-    // apple_pay / google_pay: the wallet component attaches the buyer's
-    // tokenized method at confirm time; the vault + recurring intent is
-    // declared here, on the server-created order, in the documented shape.
-    const src = {
-      stored_credential: { payment_initiator: 'CUSTOMER', payment_type: 'RECURRING' },
-      attributes: { vault: { store_in_vault: 'ON_SUCCESS' } },
+  } else if (rail === 'apple_pay') {
+    // apple_pay: the wallet component attaches the buyer's tokenized
+    // method at confirm time; the vault + recurring intent is declared
+    // here, on the server-created order, in the documented shape.
+    // (Live-proven: PayPal accepted this order shape 2026-12-19.)
+    paymentSource = {
+      apple_pay: {
+        stored_credential: { payment_initiator: 'CUSTOMER', payment_type: 'RECURRING' },
+        attributes: { vault: { store_in_vault: 'ON_SUCCESS' } },
+      },
     };
-    paymentSource = rail === 'apple_pay' ? { apple_pay: src } : { google_pay: src };
+  } else {
+    // google_pay: NO payment_source declaration on the create. PayPal
+    // refused the declared shape live (2026-12-19: HTTP 422
+    // UNPROCESSABLE_ENTITY / NOT_SUPPORTED, debug bdf130d0531e8) — the
+    // Orders API does not support a vault/stored_credential declaration
+    // for Google Pay at create time. The standard shape is a plain
+    // order: the sheet's Google Pay component attaches the buyer's
+    // method at confirmOrder. If the capture read then carries no
+    // vault token, the room activates with renewal_method 'recheckout'
+    // — the designed honest fallback, never a fabricated token.
+    paymentSource = undefined;
   }
   return { intent: 'CAPTURE', purchase_units: [pu], payment_source: paymentSource };
 }
@@ -2312,9 +2325,12 @@ async function createVaultOrder(room, rail) {
     // this purpose, never credentials — so a refused rail is debuggable
     // from the answer instead of a bare status code.
     const ppName = oj && oj.name ? String(oj.name) : null;
-    const ppIssue = oj && Array.isArray(oj.details) && oj.details[0] && oj.details[0].issue ? String(oj.details[0].issue) : null;
+    const ppD0 = oj && Array.isArray(oj.details) && oj.details[0] ? oj.details[0] : null;
+    const ppIssue = ppD0 && ppD0.issue ? String(ppD0.issue) : null;
+    const ppField = ppD0 && ppD0.field ? String(ppD0.field) : null;
+    const ppDesc = ppD0 && ppD0.description ? String(ppD0.description).slice(0, 200) : null;
     const ppDebug = oj && oj.debug_id ? String(oj.debug_id) : null;
-    const ppWhy = [ppName, ppIssue].filter(Boolean).join(' / ');
+    const ppWhy = [ppName, ppIssue, ppField, ppDesc].filter(Boolean).join(' / ');
     return { status: 502, body: { error: 'paypal_order_create_failed', detail: `PayPal refused the order (HTTP ${res.status}${ppWhy ? `: ${ppWhy}` : ''}); nothing was charged.`, paypal_debug_id: ppDebug } };
   }
   // The order is bound to THIS room, on the room's own record: the
