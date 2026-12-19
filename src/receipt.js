@@ -231,10 +231,11 @@ const ACTION_TO_TOOL = {
   cohost_demoted: 'cohost_demoted',
   wrap_submitted: 'submit_wrap',
   wrap_revised: 'submit_wrap',
+  action_item_closed: 'close_action_item',
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
-const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result'];
+const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result', 'item_id', 'outcome'];
 
 /** Build one canonical log entry: fixed key order, undefined fields omitted. */
 function canonicalEntry(e) {
@@ -280,6 +281,14 @@ function mintEntryReceipt(entry, toolVersion) {
   if (entry.instruction_channel !== undefined && entry.instruction_channel !== null) inputs.instruction_channel = entry.instruction_channel;
   if (entry.instruction_line !== undefined && entry.instruction_line !== null) inputs.instruction_line = entry.instruction_line;
   if (entry.grade !== undefined && entry.grade !== null) inputs.grade = entry.grade;
+  // Commitment-ledger closures (close_action_item): the entry commits
+  // to WHICH ledger item it closes and to the agent-submitted evidence
+  // verbatim, so a closure receipt proves both the item and the words
+  // the agent offered as proof — the ledger write is Convoco's act
+  // (EXECUTED BY CONVOCO, like every entry); the evidence is the
+  // agent's, labeled as such in the detail and in instructed_by.
+  if (entry.item_id !== undefined && entry.item_id !== null) inputs.item_id = entry.item_id;
+  if (entry.outcome !== undefined && entry.outcome !== null) inputs.outcome = entry.outcome;
   const raw = canonicalPayloadBytes(toolName, inputs, entry.result == null ? '' : entry.result);
   return {
     id: newReceiptId(),
