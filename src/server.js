@@ -918,6 +918,7 @@ function planState(room) {
   return {
     state: entitlementActive(room) ? 'paid' : 'free',
     free_meetings_total: 3,
+    free_meetings_used: 3 - effectiveFreeLeft(room),
     free_meetings_left: effectiveFreeLeft(room),
     free_meeting_cap_minutes: 60,
     features: planFeatures(room),
@@ -1298,9 +1299,10 @@ function needMeeting(ctx) {
  * none is recorded as acting on its own step (agent:<label>) — the
  * old default stamped 'host' on actions no host ever instructed,
  * which put words in the host's mouth on the record. Only entries
- * whose gate consumed real host evidence (end_meeting, admit_guest,
- * switch_cohost) carry instruction_source 'host_evidenced', stamped
- * at those call sites; Convoco's own entries carry 'service'. */
+ * whose call site consumed real host evidence (end_meeting,
+ * admit_guest, switch_cohost, and run_check via checkRequestEvidence)
+ * carry instruction_source 'host_evidenced', stamped at those call
+ * sites; Convoco's own entries carry 'service'. */
 function instructionStamp(ctx) {
   const v = ctx.params && ctx.params.instructed_by;
   if (typeof v === 'string' && v) return { instructed_by: v, instruction_source: 'agent_claimed' };
@@ -1372,6 +1374,29 @@ function latestHostInstruction(meeting, windowMs, classify) {
  *  not just its timestamp. (Publicly conceded gap, 2026-12-18.) */
 function hostInstructionEvidence(meeting, pattern, windowMs) {
   return latestHostInstruction(meeting, windowMs, (s) => (INSTRUCTION_VETO.test(s) ? 'veto' : pattern.test(s) ? 'affirmative' : null));
+}
+
+/* Check-request evidence (S1 demo fix, 2026-12-19): run_check is an
+ * agent action, so its receipt entry defaults to the agent-claimed
+ * stamp — but when the host actually asked for the check in a line
+ * on the record (a transcript line or a host chat message; the
+ * host-instruction route writes the former), the entry binds that
+ * evidence exactly as the gates bind theirs: host_evidenced, with
+ * the channel and the line carried on the entry. Before this fix a
+ * host-instruction check request bound to nothing and the sealed
+ * ran_check entry read as agent-initiated (S1 demo, rcpt_0c0851f10df8).
+ * Veto-aware with the latest word winning, like every gate: "don't
+ * check that" (or "check it later") classifies as a veto and never
+ * binds a check as host-ordered. Window is admit_guest's five
+ * minutes: the agent may speak an intro line between the ask and
+ * the check, as it did in the demo (~40s). */
+const CHECK_REQUEST_VETO = /\b(don'?t|do not|never)\b[^.!?]{0,32}\b(check|verify|confirm|fact[-\s]?check)\b|\b(check|verify|confirm)\b[^.!?]{0,24}\b(yet|later|not now)\b|\bnot yet\b/i;
+const CHECK_REQUEST_RE = /\b(check|verify|verifying|verification|confirm|fact[-\s]?check)\b/i;
+function checkRequestEvidence(meeting) {
+  return latestHostInstruction(meeting, 5 * 60 * 1000, (s) => {
+    if (CHECK_REQUEST_VETO.test(s)) return 'veto';
+    return CHECK_REQUEST_RE.test(s) ? 'affirmative' : null;
+  });
 }
 
 /* ---------------- host voice control: "say its name and it mutes" ----
@@ -1833,7 +1858,20 @@ async function toolRunCheck(ctx) {
       out = { verdict: 'could_not_verify', evidence: `Source fetch failed: ${e.message}`, source_url: sourceUrl };
     }
   }
-  logTool(m, { action: 'ran_check', detail: `Check: "${claim}" -> ${out.verdict}`, ...instructionStamp(ctx), target_url: sourceUrl || undefined, result: out.verdict });
+  // The stamp: host-evidenced when the host's own check request is
+  // on the record (see checkRequestEvidence), the agent-claimed
+  // default otherwise — never host-evidenced on the agent's say-so.
+  // One ask binds ONE check: the bound line is remembered on the
+  // meeting, so a second agent-initiated check after the same ask
+  // stamps agent-claimed (the agent's follow-through, labeled as
+  // such) instead of re-citing an instruction it did not trigger.
+  const checkEvidence = checkRequestEvidence(m);
+  const evidenceKey = checkEvidence ? `${checkEvidence.ts}|${checkEvidence.text}` : null;
+  const stamp = checkEvidence && evidenceKey !== m._check_bound_key
+    ? { instructed_by: 'host', instruction_source: 'host_evidenced', instruction_channel: checkEvidence.channel, instruction_line: capStr(checkEvidence.text, 500) }
+    : instructionStamp(ctx);
+  if (stamp.instruction_source === 'host_evidenced') m._check_bound_key = evidenceKey;
+  logTool(m, { action: 'ran_check', detail: `Check: "${claim}" -> ${out.verdict}`, ...stamp, target_url: sourceUrl || undefined, result: out.verdict });
   return out;
 }
 async function toolAdmitGuest(ctx) {
@@ -2198,20 +2236,20 @@ async function toolCloseAndIssueReceipt(ctx) {
 
 const TOOLS = [
   { name: 'get_room_context', https: { method: 'GET', path: '/api/v1/rooms/{room_id}/context' }, input_schema: { type: 'object', properties: {} }, description: 'Read the room first, every time: host, pending meeting (with join_url), speak policy, your grade, free meetings left.', handler: toolGetRoomContext },
-  { name: 'join_meeting', https: { method: 'POST', path: '/api/v1/meetings/join' }, input_schema: { type: 'object', properties: { meeting: { type: 'string', default: 'pending' }, join_url: { type: 'string' }, title: { type: 'string' } } }, description: 'Join the room\'s meeting. The host\'s designated co-host starts it (grade gate + paywall live here); on a paid room any other connected agent joins the live meeting as TEAM, the transcript and events flow to you and your presence lands on the receipt, but only the co-host acts or speaks. On a free room the co-host runs the meeting alone and a team join returns upgrade_required (what_ran_out: agent_team) with the checkout link. One co-host at a time; the host can switch who that is mid-meeting (switch_cohost). If your host handed you the meeting link, pass it as join_url: it fills the pending slot when the host has not preset one (a host preset always wins). Returns joined | waiting_room | blocked.', handler: toolJoinMeeting },
-  { name: 'speak', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/speak' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, text: { type: 'string' }, instructed_by: { type: 'string' } }, required: ['meeting_id', 'text'] }, description: 'Speak via the meeting plumbing voice. Keep turns short (one or two sentences); a new speak starts the instant it arrives, so wait until your previous line has finished (spoken_at + duration_seconds) or your lines overlap. A longer line is voiced sentence by sentence: the first sentence starts as soon as it is synthesized and the rest follow in step while it plays, so a long answer starts fast and never overlaps itself (timing_ms carries the per-chunk split and first_audio_ms). Returns spoken_at, duration_seconds, and timing_ms (the measured synthesis + injection split). Your host can mute your voice at any moment by saying your name and a stop word ("<your name>, mute yourself"): Convoco cuts your line mid-sentence and speak returns muted_by_host until your host unmutes you ("<your name>, you can talk"). Mute is voice only; your other tools keep running.', handler: toolSpeak },
-  { name: 'get_transcript', https: { method: 'GET', path: '/api/v1/meetings/{meeting_id}/transcript' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, cursor: { type: 'number' } }, required: ['meeting_id'] }, description: 'Cursor-based transcript read, how you hear spoken instructions. Also returns partial_lines: what a participant is saying right now, provisional until their final line lands; start thinking on partials, act on finals. Poll it in a tight loop while the meeting is live.', handler: toolGetTranscript },
-  { name: 'get_events', https: { method: 'GET', path: '/api/v1/meetings/{meeting_id}/events' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, cursor: { type: 'number' } }, required: ['meeting_id'] }, description: 'Cursor-based events: participant joined/left, hand raised, chat message, host addressed you by name.', handler: toolGetEvents },
-  { name: 'share_screen', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/share' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, source: { type: 'string' }, instructed_by: { type: 'string' } }, required: ['meeting_id'] }, description: 'Share your screen or a specific source on the meeting screen.', handler: toolShareScreen },
-  { name: 'post_chat', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/chat' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, text: { type: 'string' }, instructed_by: { type: 'string' } }, required: ['meeting_id', 'text'] }, description: 'Post a message, link, or result in the meeting chat.', handler: toolPostChat },
-  { name: 'pull_up', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/pull-up' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, url: { type: 'string' }, instructed_by: { type: 'string' } }, required: ['meeting_id', 'url'] }, description: 'Put a URL, document, or result on the shared screen.', handler: toolPullUp },
-  { name: 'run_check', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/checks' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, claim: { type: 'string' }, source_url: { type: 'string' }, instructed_by: { type: 'string' } }, required: ['meeting_id', 'claim'] }, description: 'Check a claim against a source. Verdicts: confirmed | contradicted | could_not_verify. No source or no browsing = could_not_verify, never a guess.', handler: toolRunCheck },
-  { name: 'admit_guest', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/admit' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, guest: { type: 'string' } }, required: ['meeting_id', 'guest'] }, description: 'Admit a waiting guest. Host-only guardrail: the guest must be host-named (start flow or live instruction).', handler: toolAdmitGuest },
-  { name: 'end_meeting', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/end' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' } }, required: ['meeting_id'] }, description: 'End the meeting. Co-host only. Host-only guardrail: requires a host instruction in transcript/chat within the preceding 60 seconds.', handler: toolEndMeeting },
-  { name: 'switch_cohost', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/switch-cohost' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, agent_label: { type: 'string' } }, required: ['meeting_id', 'agent_label'] }, description: 'Hand the co-host controls to a team agent already in this meeting. Co-host only, and only on a host instruction (transcript/chat within 60 seconds) that asks for the switch and names the next co-host. The switch lands on the receipt; you drop to team.', handler: toolSwitchCohost },
-  { name: 'submit_wrap', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/wrap' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, summary: { type: 'string' }, decisions: { type: 'array', items: { type: 'string' } }, action_items: { type: 'array', items: { type: 'object', properties: { owner: { type: 'string' }, task: { type: 'string' } }, required: ['owner', 'task'] } } }, required: ['meeting_id', 'summary'] }, description: 'Submit the meeting wrap, your summary, the decisions, and the action items, at the end of every meeting, before end_meeting. The wrap is YOUR authored content: Convoco labels it "submitted by the agent, sealed by Convoco", binds its sha256 into the receipt\'s entry chain, and renders it in its own section of the receipt, never as Convoco-verified fact (the entries are Convoco\'s log; the wrap is what you said). Co-host only. One wrap per meeting; submit again to revise, the revision replaces it and the supersession is recorded as an entry. Caps: summary \u2264 4000 chars, \u2264 25 decisions (\u2264 500 each), \u2264 25 action items (owner \u2264 200, task \u2264 1000), \u2264 10 submissions per meeting; an out-of-shape wrap is refused whole, never truncated.', handler: toolSubmitWrap },
-  { name: 'close_action_item', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/close-action-item' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' }, item_id: { type: 'string' }, outcome: { type: 'string' } }, required: ['meeting_id', 'item_id', 'outcome'] }, description: 'Close an action item from an earlier meeting in this room, in THIS live meeting, when your host confirms it is done. The item_id is exactly as get_room_context lists it in open_action_items; outcome is the evidence (what proves it is done: the file, the link, the shipped thing), up to 500 characters. The closure is Convoco\u2019s ledger write: it lands on this meeting\u2019s receipt as an action_item_closed entry committed by its own AER-1 receipt, with your evidence carried in the entry labeled as submitted by you. Co-host only, live meeting only. An item closes no other way: a later wrap leaving it out does not close it, and an unclosed item stays open and keeps surfacing in get_room_context. Closing an item from another room returns item_not_found; closing one twice returns already_closed.', handler: toolCloseActionItem },
-  { name: 'close_and_issue_receipt', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/receipt' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string' } }, required: ['meeting_id'] }, description: 'Trigger receipt issuance. Convoco generates the receipt from its own tool-call log; you never author entries.', handler: toolCloseAndIssueReceipt },
+  { name: 'join_meeting', https: { method: 'POST', path: '/api/v1/meetings/join' }, input_schema: { type: 'object', properties: { meeting: { type: 'string', default: 'pending', description: "Which meeting to join: 'pending' (the default) uses the room's preset pending meeting." }, join_url: { type: 'string', description: 'A meeting link your host handed you; it fills the pending slot when the host has not preset one (a host preset always wins).' }, title: { type: 'string', description: 'An optional title for the meeting when you supply the link.' } } }, description: 'Join the room\'s meeting. The host\'s designated co-host starts it (grade gate + paywall live here); on a paid room any other connected agent joins the live meeting as TEAM, the transcript and events flow to you and your presence lands on the receipt, but only the co-host acts or speaks. On a free room the co-host runs the meeting alone and a team join returns upgrade_required (what_ran_out: agent_team) with the checkout link. One co-host at a time; the host can switch who that is mid-meeting (switch_cohost). If your host handed you the meeting link, pass it as join_url: it fills the pending slot when the host has not preset one (a host preset always wins). Returns joined | waiting_room | blocked.', handler: toolJoinMeeting },
+  { name: 'speak', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/speak' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, text: { type: 'string', description: 'The words to speak through the meeting voice; keep it to one or two sentences per call.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'text'] }, description: 'Speak via the meeting plumbing voice. Keep turns short (one or two sentences); a new speak starts the instant it arrives, so wait until your previous line has finished (spoken_at + duration_seconds) or your lines overlap. A longer line is voiced sentence by sentence: the first sentence starts as soon as it is synthesized and the rest follow in step while it plays, so a long answer starts fast and never overlaps itself (timing_ms carries the per-chunk split and first_audio_ms). Returns spoken_at, duration_seconds, and timing_ms (the measured synthesis + injection split). Your host can mute your voice at any moment by saying your name and a stop word ("<your name>, mute yourself"): Convoco cuts your line mid-sentence and speak returns muted_by_host until your host unmutes you ("<your name>, you can talk"). Mute is voice only; your other tools keep running.', handler: toolSpeak },
+  { name: 'get_transcript', https: { method: 'GET', path: '/api/v1/meetings/{meeting_id}/transcript' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, cursor: { type: 'number', description: 'The cursor returned by the previous read; omit it to read from the start.' } }, required: ['meeting_id'] }, description: 'Cursor-based transcript read, how you hear spoken instructions. Also returns partial_lines: what a participant is saying right now, provisional until their final line lands; start thinking on partials, act on finals. Poll it in a tight loop while the meeting is live.', handler: toolGetTranscript },
+  { name: 'get_events', https: { method: 'GET', path: '/api/v1/meetings/{meeting_id}/events' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, cursor: { type: 'number', description: 'The cursor returned by the previous read; omit it to read from the start.' } }, required: ['meeting_id'] }, description: 'Cursor-based events: participant joined/left, hand raised, chat message, host addressed you by name.', handler: toolGetEvents },
+  { name: 'share_screen', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/share' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, source: { type: 'string', description: 'What to share: your screen, or a specific source to put on the meeting screen.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id'] }, description: 'Share your screen or a specific source on the meeting screen.', handler: toolShareScreen },
+  { name: 'post_chat', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/chat' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, text: { type: 'string', description: 'The message, link, or result to post in the meeting chat.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'text'] }, description: 'Post a message, link, or result in the meeting chat.', handler: toolPostChat },
+  { name: 'pull_up', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/pull-up' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, url: { type: 'string', description: 'The URL of the page, document, or result to put on the shared screen.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'url'] }, description: 'Put a URL, document, or result on the shared screen.', handler: toolPullUp },
+  { name: 'run_check', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/checks' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, claim: { type: 'string', description: 'The claim to check, stated exactly as it was made.' }, source_url: { type: 'string', description: 'The source URL to check the claim against; with no fetchable source the verdict is could_not_verify.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'claim'] }, description: 'Check a claim against a source. Verdicts: confirmed | contradicted | could_not_verify. No source or no browsing = could_not_verify, never a guess.', handler: toolRunCheck },
+  { name: 'admit_guest', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/admit' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, guest: { type: 'string', description: 'The name of the waiting guest to admit, as the host named them.' } }, required: ['meeting_id', 'guest'] }, description: 'Admit a waiting guest. Host-only guardrail: the guest must be host-named (start flow or live instruction).', handler: toolAdmitGuest },
+  { name: 'end_meeting', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/end' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' } }, required: ['meeting_id'] }, description: 'End the meeting. Co-host only. Host-only guardrail: requires a host instruction in transcript/chat within the preceding 60 seconds.', handler: toolEndMeeting },
+  { name: 'switch_cohost', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/switch-cohost' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, agent_label: { type: 'string', description: 'The label of the team agent already in this meeting who takes over as co-host.' } }, required: ['meeting_id', 'agent_label'] }, description: 'Hand the co-host controls to a team agent already in this meeting. Co-host only, and only on a host instruction (transcript/chat within 60 seconds) that asks for the switch and names the next co-host. The switch lands on the receipt; you drop to team.', handler: toolSwitchCohost },
+  { name: 'submit_wrap', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/wrap' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, summary: { type: 'string', description: 'Your summary of the meeting, up to 4000 characters.' }, decisions: { type: 'array', items: { type: 'string' }, description: 'The decisions made in the meeting: up to 25, each up to 500 characters.' }, action_items: { type: 'array', items: { type: 'object', properties: { owner: { type: 'string', description: 'The person or agent who owns this action item.' }, task: { type: 'string', description: 'What the owner is to do.' } }, required: ['owner', 'task'] }, description: 'The action items from the meeting: up to 25, each with an owner and a task.' } }, required: ['meeting_id', 'summary'] }, description: 'Submit the meeting wrap, your summary, the decisions, and the action items, at the end of every meeting, before end_meeting. The wrap is YOUR authored content: Convoco labels it "submitted by the agent, sealed by Convoco", binds its sha256 into the receipt\'s entry chain, and renders it in its own section of the receipt, never as Convoco-verified fact (the entries are Convoco\'s log; the wrap is what you said). Co-host only. One wrap per meeting; submit again to revise, the revision replaces it and the supersession is recorded as an entry. Caps: summary \u2264 4000 chars, \u2264 25 decisions (\u2264 500 each), \u2264 25 action items (owner \u2264 200, task \u2264 1000), \u2264 10 submissions per meeting; an out-of-shape wrap is refused whole, never truncated.', handler: toolSubmitWrap },
+  { name: 'close_action_item', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/close-action-item' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, item_id: { type: 'string', description: 'The item id exactly as get_room_context lists it in open_action_items.' }, outcome: { type: 'string', description: 'The evidence the item is done (the file, the link, the shipped thing), up to 500 characters.' } }, required: ['meeting_id', 'item_id', 'outcome'] }, description: 'Close an action item from an earlier meeting in this room, in THIS live meeting, when your host confirms it is done. The item_id is exactly as get_room_context lists it in open_action_items; outcome is the evidence (what proves it is done: the file, the link, the shipped thing), up to 500 characters. The closure is Convoco\u2019s ledger write: it lands on this meeting\u2019s receipt as an action_item_closed entry committed by its own AER-1 receipt, with your evidence carried in the entry labeled as submitted by you. Co-host only, live meeting only. An item closes no other way: a later wrap leaving it out does not close it, and an unclosed item stays open and keeps surfacing in get_room_context. Closing an item from another room returns item_not_found; closing one twice returns already_closed.', handler: toolCloseActionItem },
+  { name: 'close_and_issue_receipt', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/receipt' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' } }, required: ['meeting_id'] }, description: 'Trigger receipt issuance. Convoco generates the receipt from its own tool-call log; you never author entries.', handler: toolCloseAndIssueReceipt },
 ];
 const TOOL_BY_NAME = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 
@@ -2853,6 +2891,22 @@ function extractCapture(o) {
   return { capture, kind, vault, customId: pu.custom_id || null };
 }
 
+/* Found-and-paid swarm, C1-narrowed (2026-12-19): server-side
+ * structured logging of the three money-path events the core already
+ * sees, one line per event, greppable in the service log:
+ *   MONEY_PATH event=<name> room=<slug> ts=<ISO> detail=<short>
+ * Events: plan_summary_spent (a plan-summary read for a room whose
+ * effectiveFreeLeft==0, the sheet-arrival proxy), order_created (a
+ * vault order-create returning 201, detail carries the rail),
+ * capture_result (a capture completing or failing, detail carries
+ * the outcome). No storage, no client-side events, no receipt
+ * entries. Logging must never break the money path, hence the guard. */
+function moneyPathLog(event, room, detail) {
+  try {
+    console.log(`MONEY_PATH event=${event} room=${room && room.slug ? room.slug : '-'} ts=${new Date().toISOString()} detail=${detail || ''}`);
+  } catch (e) { /* the log is a measurement, never a gate */ }
+}
+
 async function createVaultOrder(room, rail) {
   if (entitlementActive(room)) {
     if (room.billing && room.billing.mode === 'vault' && room.billing.status === 'cancelled') {
@@ -2892,6 +2946,7 @@ async function createVaultOrder(room, rail) {
   room.vault_orders = [...(room.vault_orders || []).filter((o) => o.status === 'created').slice(-4),
     { order_id: oj.id, rail, status: 'created', created_at: now() }];
   store.save();
+  moneyPathLog('order_created', room, 'rail=' + rail);
   return { status: 201, body: { order_id: oj.id, rail, amount: '29.00', currency: 'USD' } };
 }
 
@@ -3240,7 +3295,7 @@ function agentPayContract() {
     price: { amount: '29.00', currency: 'USD', per: 'month', per_what: 'one host, one room: unlimited meetings with no minute cap, the whole agent team in the meeting (up to 10 agents, one co-host at a time), the full receipt history with the wrap archive and one-file export' },
     route_agent_pays: {
       name: 'x402 (agent pays programmatically)',
-      status: (CONFIG.x402PayTo && CONFIG.x402FacilitatorUrl) ? 'Live on this service: live settlement verifies and settles through the configured x402 facilitator.' : 'Not live on this deployment yet: the receiving wallet (pay_to) and the x402 facilitator are not both configured, so an x402 payment cannot settle here. Until they are set, the human handoff route below is the way to pay.',
+      status: (CONFIG.x402PayTo && CONFIG.x402FacilitatorUrl) ? 'Configured and live-shaped: settlement verifies and settles through the configured x402 facilitator, and no live settlement has completed on this service yet. The first settle proves the last mile.' : 'Not live on this deployment yet: the receiving wallet (pay_to) and the x402 facilitator are not both configured, so an x402 payment cannot settle here. Until they are set, the human handoff route below is the way to pay.',
       mechanism: 'HTTP 402 Payment Required (x402 protocol, the same pattern as the Zambo Day Pass). The agent requests activation for the room; the service answers 402 with payment requirements; the agent pays from its own wallet and retries with the payment proof header; the service verifies settlement and marks the room paid.',
       endpoint: `POST ${BASE_URL}/api/v1/rooms/{room}/activate`,
       // The canonical x402Requirements object, room-scoped in
@@ -4082,9 +4137,20 @@ async function handleRequest(req, res) {
       // Browsers landing here get a real page, not raw JSON: the deploy
       // routes /agent to this service, shadowing the bundle's HTML
       // landing — the negotiation keeps both audiences served.
-      if ((req.headers.accept || '').includes('text/html')) {
-        const inner = `<p class="lime" style="font-weight:700;letter-spacing:.04em">CONVOCO, AGENT LOCATOR</p>
-<h1>Your agent's room is one line away.</h1>
+      // Found-and-paid swarm, B7 (2026-12-19): the HTML view is now the
+      // human summary (what the agent does, the grade, what needs the
+      // human, what never does), served only when the request asks for
+      // HTML and does not ask for JSON; every other request returns the
+      // locator JSON byte-identical to before this change.
+      const acceptHdr = req.headers.accept || '';
+      if (acceptHdr.includes('text/html') && !acceptHdr.includes('application/json')) {
+        const inner = `<p class="lime" style="font-weight:700;letter-spacing:.04em">CONVOCO, IN PLAIN TERMS</p>
+<h1>Your agent runs the meeting. You hold the receipt.</h1>
+<p>Convoco is the bring-your-own-agent meeting room. Your own agent joins your Zoom, Google Meet, or Teams call as a participant, your one tap makes it co-host, and it runs the meeting: it speaks, shares its screen, posts in chat, and does the work live while you talk. Everything it does lands on a receipt Convoco issues from its own server-side log, a record the agent never writes and cannot edit, checkable by anyone you hand the link to.</p>
+<div class="card"><p style="margin:0 0 6px"><strong>Graded before its first meeting</strong></p>
+<p style="margin:0">Before it runs a meeting, your agent takes a self-test and Convoco grades what it can actually do: full co-host, chat-and-share, listen-only, or cannot run. The grade is computed from what the test observed, never from the agent's own say-so, and it shows on your room page.</p></div>
+<div class="card"><p style="margin:0 0 6px"><strong>What needs you, and what never does</strong></p>
+<p style="margin:0">Two things need a human: approving your agent once (the device code it shows you, or a paste token from your room page), and the paywall, because the first 3 meetings are free and keeping the room after that is $29/month, a payment only you make. Everything else never needs you: claiming the room, connecting, and running the 3 free meetings are the agent's own work, start to finish.</p></div>
 <p>This address is the locator, not a manifest: a manifest needs a room. Ask your host for their room name, then fetch <code>${esc(BASE_URL)}/&lt;room-name&gt;/agent</code>, that is the room manifest an agent connects with.</p>
 <div class="card"><p style="margin:0 0 6px"><strong>For agents</strong></p>
 <p style="margin:0">Connect document: <a href="${esc(BASE_URL)}/agent/connect.md">/agent/connect.md</a><br>Skill file: <a href="${esc(BASE_URL)}/agent/skill.md">/agent/skill.md</a><br>Discovery: <a href="${esc(BASE_URL)}/.well-known/convoco.json">/.well-known/convoco.json</a></p></div>
@@ -4230,7 +4296,7 @@ ${(wrapReceipt.wrap.action_items || []).length ? `<p style="margin:0 0 4px"><str
 <p style="margin-bottom:0"><a href="${esc(renewalUrl)}">Fix my renewal, $29/month</a></p></div>`;
       } else {
         billing = `<h2>Billing</h2>
-<p>Plan: free, ${esc(effectiveFreeLeft(room))} of 3 free meetings left across your rooms · guests always free. No card, no subscription: nothing to cancel.</p>`;
+<p>Plan: free, ${esc(3 - effectiveFreeLeft(room))} meetings used, ${esc(effectiveFreeLeft(room))} free meetings left across your rooms · guests always free. No card, no subscription: nothing to cancel.</p>`;
       }
       const mint = `<div class="card"><p style="margin-top:0"><strong>Connect an agent with a paste token.</strong> If your agent can't use the approval code, mint a token here and hand it the token line. The line is shown once, on the next page, treat it like a password.</p>
 <form method="post" action="/${esc(room.slug)}/agents/mint"><label>Agent name<br><input name="agent_label" autocomplete="off" style="margin:8px 0 14px"></label><br><label>Host key<br><input name="host_key" type="password" autocomplete="off" style="margin:8px 0 14px"></label><br><button>Mint a paste token</button></form></div>`;
@@ -5051,12 +5117,16 @@ document.getElementById('dc-who').addEventListener('click', async () => {
         // subscription status), and nothing else.
         settleRoom(room);
         const plan = planState(room);
+        // Found-and-paid swarm, C1-narrowed (2026-12-19): a plan-summary
+        // read for a spent-pool room is the sheet-arrival proxy; log it
+        // so the first real buyer at the brink is a measurement.
+        if (effectiveFreeLeft(room) === 0) moneyPathLog('plan_summary_spent', room, 'sheet_arrival_proxy');
         // Swarm argue 3, C3-1: the sheet asserts state-specific
         // headlines only against these fields, so the summary must
         // carry them: how many free meetings are actually left, and
         // whether a renewal actually failed. Both are already public
         // on the room page; nothing new is exposed.
-        return send(res, 200, { state: plan.state, subscription_status: room.subscription ? room.subscription.status : null, free_meetings_left: plan.free_meetings_left, renewal_state: plan.billing && plan.billing.renewal_state ? plan.billing.renewal_state : (plan.renewal_handoff_url ? 'renewal_failed' : null) });
+        return send(res, 200, { state: plan.state, subscription_status: room.subscription ? room.subscription.status : null, free_meetings_used: plan.free_meetings_used, free_meetings_left: plan.free_meetings_left, renewal_state: plan.billing && plan.billing.renewal_state ? plan.billing.renewal_state : (plan.renewal_handoff_url ? 'renewal_failed' : null) });
       }
       if (req.method === 'GET' && rest === 'plan') {
         const a = authAgent(req, room.room_id); if (a.error) return send(res, a.status, { error: a.error });
@@ -5102,6 +5172,7 @@ document.getElementById('dc-who').addEventListener('click', async () => {
         const b = await readBody(req);
         if (!b.order_id) return send(res, 400, { error: 'order_id_required' });
         const r = await captureVaultOrder(room, String(b.order_id));
+        moneyPathLog('capture_result', room, 'outcome=' + ((r.body && (r.body.error || r.body.status)) || ('http_' + r.status)));
         return send(res, r.status, r.body);
       }
     }
@@ -5532,6 +5603,7 @@ ${(g.wrap.action_items || []).length ? `<h3>Action items</h3><ul class="rc-items
         ? `This meeting was run by ${esc(first)}’s own agent, and the wrap above is its work, sealed. Your agent can run yours.`
         : `This meeting was run by ${esc(first)}’s own agent, and the record above is its work, sealed. Your agent can run yours.`;
       const inner = `<div class="rc-page">${hero}
+<p style="margin:16px 0 0;font-size:1.05rem">Your agent can run yours. <a href="/claim">Claim your room</a></p>
 <p class="muted">This is the guest copy of this meeting's receipt: the same sealed record ${esc(first)} holds, framed for the people who were in the room. The full receipt, with the AER-1 math and what the receipt does and does not cover, lives on <a href="/receipts/${esc(r.receipt_id)}">its verify page</a>.</p>
 <h2>What the agent did</h2>
 <div class="card"><ol class="rc-tl">${tl}</ol></div>

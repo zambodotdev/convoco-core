@@ -128,6 +128,9 @@ async function runCore(request, env) {
   // So while a request is being handled, own-origin GETs of non-API
   // documents are served internally from the already-hydrated store
   // (read-only handlers; no second hydration, no queue re-entry).
+  // A core miss on that internal serve (a static-owned page the
+  // core does not own) falls back to the origin, mirroring the
+  // outer pipeline's coreMiss pass-through — see the wrapper below.
   // Everything else uses the real fetch, untouched.
   const realFetch = globalThis.fetch;
   const selfOrigin = new URL(env.BASE_URL || request.url).origin;
@@ -138,6 +141,38 @@ async function runCore(request, env) {
       if (method === 'GET' && u.origin === selfOrigin && !u.pathname.startsWith('/api/') && u.pathname !== '/mcp') {
         const inner = toRes();
         await handleRequest(toReq(new Request(u.toString(), { headers: (init && init.headers) || {} }), ''), inner);
+        /* S1 demo fix (2026-12-19): the internal serve answers only
+         * what the CORE owns. A static-owned page (/price is the
+         * canonical case) is a core miss here — the core's generic
+         * 404 — and returning it raw made run_check report "Source
+         * fetch returned HTTP 404" for the service's own public
+         * pages (rcpt_0c0851f10df8), because the pass-through
+         * fallback (coreMiss -> fetchOrigin) lives in the outer
+         * pipeline and never sees this inner response. On a core
+         * miss, with the pass-through armed, fall back to the
+         * origin exactly as fetchOrigin does (STATIC_ORIGIN when
+         * set, else the public origin, which reaches the Pages
+         * origin without re-entering this Worker — the same
+         * behaviour the outer pass-through relies on). Disarmed
+         * (local/test posture) the internal 404 stands, exactly as
+         * before. An origin failure also falls back to the internal
+         * response: the fallback can only improve the answer. */
+        const armed = Boolean(env && env.STATIC_ORIGIN) || Boolean(env && env.BASE_URL === 'https://convoco.tech');
+        if (armed && coreMiss({ method: 'GET', headers: { get: () => null } }, u.pathname, inner.statusCode, inner.bodyOut)) {
+          try {
+            const target = (env.STATIC_ORIGIN || u.origin) + u.pathname + u.search;
+            const hdrs = new Headers((init && init.headers) || {});
+            hdrs.set('x-convoco-passthrough', '1');
+            const originRes = await realFetch(target, { method: 'GET', headers: hdrs, redirect: (init && init.redirect) || 'follow', signal: init && init.signal });
+            if (originRes) return originRes;
+          } catch (e) {
+            /* The caller's own timeout firing mid-fetch keeps its
+             * meaning (the outer catch re-runs the real fetch with
+             * the aborted signal, which fails as an abort); any
+             * other origin failure keeps the internal response. */
+            if (init && init.signal && init.signal.aborted) throw e;
+          }
+        }
         return new Response(inner.bodyOut, { status: inner.statusCode, headers: inner.headersOut });
       }
     } catch (_) { /* fall through to the real fetch */ }
