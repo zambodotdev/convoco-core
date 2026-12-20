@@ -242,7 +242,7 @@ const ACTION_TO_TOOL = {
 };
 
 const RECEIPT_ACTIONS = new Set(Object.keys(ACTION_TO_TOOL));
-const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result', 'item_id', 'outcome', 'unplayed_seconds', 'resume_gap_seconds', 'question_gap_seconds'];
+const ENTRY_KEY_ORDER = ['ts', 'action', 'detail', 'instructed_by', 'instruction_source', 'instruction_channel', 'instruction_line', 'grade', 'target_url', 'result', 'item_id', 'outcome', 'unplayed_seconds', 'heard_seconds', 'resume_gap_seconds', 'question_gap_seconds'];
 
 /** Build one canonical log entry: fixed key order, undefined fields omitted. */
 function canonicalEntry(e) {
@@ -301,6 +301,12 @@ function mintEntryReceipt(entry, toolVersion) {
   // question-to-answer gap on spoke entries. Committed like every
   // other stamp, so the numbers a reader quotes are hash-bound.
   if (entry.unplayed_seconds !== undefined && entry.unplayed_seconds !== null) inputs.unplayed_seconds = entry.unplayed_seconds;
+  // Heard-extent stamp (Defect B fix, 2026-12-20): how much of a
+  // spoke line the call actually heard, measured at seal time
+  // against the transcript of record. Committed like the other
+  // server-measured stamps, so the extent a reader quotes is
+  // hash-bound to the entry it describes.
+  if (entry.heard_seconds !== undefined && entry.heard_seconds !== null) inputs.heard_seconds = entry.heard_seconds;
   if (entry.resume_gap_seconds !== undefined && entry.resume_gap_seconds !== null) inputs.resume_gap_seconds = entry.resume_gap_seconds;
   if (entry.question_gap_seconds !== undefined && entry.question_gap_seconds !== null) inputs.question_gap_seconds = entry.question_gap_seconds;
   const raw = canonicalPayloadBytes(toolName, inputs, entry.result == null ? '' : entry.result);

@@ -2324,6 +2324,126 @@ async function toolCloseActionItem(ctx) {
   };
 }
 
+/* ---------------- heard-extent reconciliation (Defect B fix) ----------------
+ * A platform-side mute (the host muting the agent from the meeting
+ * app's own UI) emits no event this service consumes: the vendor
+ * accepts the injected audio, and the spoke entry sealed with the
+ * injection record ("spoken 70.2s", full text) while the room in
+ * fact heard only the opening seconds before the mute cut the call
+ * mix (live proof, 2026-12-20 retest, rcpt_bcb3c091af02: ~3s heard
+ * of a 70.2s line). Convoco's OWN voice control never had this gap —
+ * its cut stops the injection itself and stamps agent_muted /
+ * unplayed_seconds from the service's own state — and this pass does
+ * not touch that path: it reconciles the entries the injection
+ * record alone would overstate.
+ *
+ * The reconciliation runs once, at seal time, inside
+ * toolCloseAndIssueReceipt after the transcript phase of the
+ * harvest has been awaited, against the transcript OF RECORD: the
+ * lines the call's own mix produced, diarized to the agent. Each
+ * plain spoke entry (result "spoken Ns" — the injection claim) is
+ * measured against the agent-attributed lines that start inside its
+ * own injection window (the previous spoke entry's log stamp to
+ * this entry's, plus a short tail for the vendor's utterance
+ * clock), and is stamped heard_seconds: the seconds of the line the
+ * call actually heard, estimated as the covered fraction of the
+ * injected duration (word-level prefix coverage of the line's text,
+ * tolerant of ASR word loss — a fully heard line reaches its tail
+ * within the tolerance and seals exactly as before; a line the mix
+ * never carried seals as not heard). A materially truncated line
+ * also carries unplayed_seconds, the remainder that never aired —
+ * the same stamp the agent_muted entry carries — and its result
+ * words say so, so the full verify page and the guest copy (which
+ * carries the result, not the internals) tell the same truth. The
+ * stamps are committed in the entry's AER-1 inputs at minting
+ * (receipt.js), like every other server-measured stamp.
+ *
+ * Scope, honestly: only vendor-route meetings reconcile. On the
+ * sim and room-only routes the transcript is the service's own
+ * record of its speech (the adapter writes the line as it speaks);
+ * there is no independent mix to measure against, so entries seal
+ * unstamped, exactly as before — no evidence is not treated as
+ * evidence of not-hearing. And the reconciliation requires
+ * positive evidence the record reflects the agent's channel: at
+ * least one agent-attributed line in the transcript of record. A
+ * meeting whose record carries no agent speech at all — recorder
+ * absent, vendor pipeline down, or the agent excluded end to end —
+ * cannot be separated into those causes by anything the core
+ * holds, so it seals unstamped rather than stamping a not-heard
+ * claim the record cannot support; every partial case (the live
+ * defect's shape: an opening fragment heard, the rest cut) has
+ * agent speech in the record and reconciles. Sealed receipts are
+ * immutable: this applies to new seals only. */
+function heardWordsOf(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
+}
+/* How far into W the heard stream H reaches: the length of W's
+ * prefix the call demonstrably heard. Greedy in-order walk; an
+ * unmatched heard word is ASR noise and is skipped, an unmatched
+ * spoken word is an ASR drop or substitution and is skipped within
+ * a small budget (a fully heard line loses a few words to ASR and
+ * must still reach its tail). Once the budget is spent, further
+ * matching words no longer extend the prefix — that stall IS the
+ * cut. The budget only ever tolerates drops while the stream keeps
+ * demonstrably continuing the line; it cannot create coverage
+ * after the stream stops. */
+function heardPrefixExtent(W, H) {
+  const budget = Math.max(3, Math.ceil(W.length * 0.15));
+  let i = 0; let skips = 0;
+  for (let j = 0; j < H.length && i < W.length; j++) {
+    if (H[j] === W[i]) { i++; continue; }
+    if (i + 1 < W.length && H[j] === W[i + 1] && skips + 1 <= budget) { skips += 1; i += 2; continue; }
+    if (i + 2 < W.length && H[j] === W[i + 2] && skips + 2 <= budget) { skips += 2; i += 3; continue; }
+  }
+  return i;
+}
+function reconcileSpokeHeardExtent(m) {
+  if (!m || !m.vendor || m.vendor.provider !== 'recall') return;
+  const transcript = Array.isArray(m.transcript) ? m.transcript : [];
+  const agentLines = transcript
+    .filter((l) => l && l.speaker_role === 'agent' && l.text && isFinite(Date.parse(l.ts)))
+    .map((l) => ({ ts: Date.parse(l.ts), words: heardWordsOf(l.text) }))
+    .sort((a, b) => a.ts - b.ts);
+  if (!agentLines.length) return; // no agent speech in the record: no evidence either way
+  let cursor = 0; // agent lines are claimed in order, each by one entry's window
+  let windowOpen = 0; // the transcript holds only this meeting's lines
+  for (const e of (m.tool_log || [])) {
+    if (!e || e.action !== 'spoke') continue;
+    const entryMs = Date.parse(e.ts);
+    // A line belongs to the entry that was speaking when it
+    // started: the window runs from the previous entry's stamp to
+    // this one's, plus a small grain for the vendor's clock — a
+    // wide tail would let an earlier entry swallow the next line.
+    const windowClose = isFinite(entryMs) ? entryMs + 250 : Infinity;
+    const heard = [];
+    while (cursor < agentLines.length && agentLines[cursor].ts <= windowClose) {
+      if (agentLines[cursor].ts > windowOpen) heard.push(...agentLines[cursor].words);
+      cursor++;
+    }
+    if (isFinite(entryMs)) windowOpen = entryMs;
+    if (e.heard_seconds !== undefined) continue; // already reconciled (a retried close)
+    const dm = /^spoken (\d+(?:\.\d+)?)s$/.exec(String(e.result || ''));
+    if (!dm) continue; // voice_cut and every other shape already carry their own truth
+    const dur = parseFloat(dm[1]);
+    const W = heardWordsOf(e.detail);
+    if (!(dur > 0) || !W.length) continue;
+    const extent = heardPrefixExtent(W, heard);
+    const frac = extent / W.length;
+    if (extent === 0) {
+      e.heard_seconds = 0;
+      e.unplayed_seconds = dur;
+      e.result = `spoken ${dm[1]}s injected; not heard in the call`;
+    } else if (frac >= 0.9) {
+      e.heard_seconds = dur; // fully heard within ASR tolerance: the entry seals as before
+    } else {
+      const heardSeconds = Math.round(dur * frac * 10) / 10;
+      e.heard_seconds = heardSeconds;
+      e.unplayed_seconds = Math.round((dur - heardSeconds) * 10) / 10;
+      e.result = `spoken ${dm[1]}s injected; heard in the call about ${heardSeconds}s, cut off in the call`;
+    }
+  }
+}
+
 async function toolCloseAndIssueReceipt(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'ended') return { error: 'meeting_not_ended', detail: 'Call end_meeting first (host instruction required); the receipt issues from the ended meeting\'s log.' };
@@ -2338,6 +2458,11 @@ async function toolCloseAndIssueReceipt(ctx) {
   // close can have issued the receipt while this call waited, so
   // the exactly-once check runs again before issuing.
   if (m.receipt_id) { const existing = store.receipts.get(m.receipt_id); const pw0 = planWarning(ctx.room); return pw0 ? { receipt: existing, plan_warning: pw0 } : { receipt: existing }; }
+  // Defect B: with the transcript of record final, reconcile every
+  // spoke entry against what the call actually heard before the log
+  // seals into the receipt — a platform-side mute the core never
+  // saw must not seal as a fully spoken line.
+  reconcileSpokeHeardExtent(m);
   const room = ctx.room;
   // Meeting counter (§5.3): settled here if no earlier interaction
   // settled it — the spend happened at minute 5 either way; the
