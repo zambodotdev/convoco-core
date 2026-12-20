@@ -2388,7 +2388,35 @@ async function toolCloseActionItem(ctx) {
  * its stamps (agentStreamPlaceable); when it cannot, entries are
  * judged by sequential allocation over the stream's words, and a
  * line neither pass can judge seals unstamped — never guessed at
- * in either direction. The window pass itself is untouched. */
+ * in either direction. The window pass itself is untouched.
+ *
+ * V3 (same day, after hosted proof attempt 2, rcpt_e5a8492586c7):
+ * the web-client stream is not merely delivery-stamped, it is
+ * SPLICED — the control's fragment sat inside the disclosure, the
+ * disclosure's closing words were displaced into the long line's
+ * span, and a garbled disclosure-head fragment trailed at the
+ * end. Allocation reads a stream as one ordered run per line, so
+ * it starved at the splices: the disclosure sealed a cut that
+ * never happened (35.2s heard of 46.9s) and the long line sealed
+ * 1.9s heard against a stream carrying ~91% of its words. A
+ * stream whose lines interleave cannot support extent judging in
+ * either direction — its relationship to what the room heard is
+ * unreliable — so before any judging, the reconciliation tests
+ * the stream for splicing (agentStreamSpliced): a line's head
+ * recurring outside its own best run, a line's unheard closing
+ * words surfacing after a later line's run has begun, or two
+ * near-fully-carried lines whose runs overlap. A spliced record
+ * seals UNSTAMPED — the plain injection record, exactly as
+ * receipts sealed before extent stamps existed — and the meeting
+ * record carries the skip note (vendor.heard_reconciliation).
+ * The gate is conservative by design: when in doubt it treats
+ * the stream as spliced, because an unstamped entry claims
+ * nothing, while a wrong stamp claims something false. Its
+ * documented limit: a small mid-line fragment splice carrying
+ * no head or tail signature and no near-full overlap can still
+ * reach allocation; the gate catches the shapes the live record
+ * actually produced, not every corruption a stream could in
+ * principle carry. */
 function heardWordsOf(text) {
   return String(text || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
 }
@@ -2451,6 +2479,19 @@ function reconcileSpokeHeardExtent(m) {
     .map((l) => ({ ts: Date.parse(l.ts), words: heardWordsOf(l.text) }))
     .sort((a, b) => a.ts - b.ts);
   if (!agentLines.length) return; // no agent speech in the record: no evidence either way
+  // V3 splice gate, before any judging: a stream whose lines
+  // interleave into each other (proven live on the second hosted
+  // attempt, rcpt_e5a8492586c7) cannot support an extent read in
+  // either direction — allocation starved at its splices and
+  // sealed a cut that never happened. A spliced record seals
+  // unstamped, the plain injection record, and the meeting
+  // record carries the skip note where an operator can find it;
+  // the vendor readers enumerate their fields, so the note never
+  // rides a receipt or a guest copy.
+  if (agentStreamSpliced(m, agentLines)) {
+    m.vendor.heard_reconciliation = { status: 'skipped', reason: 'spliced_stream', at: new Date().toISOString() };
+    return;
+  }
   // Two transcript shapes reach this point. In the mix-time shape
   // the vendor stamps each line as the call hears it, and the
   // window pass attributes lines to entries by those stamps. In
@@ -2464,6 +2505,119 @@ function reconcileSpokeHeardExtent(m) {
   // judged by its words instead: sequential allocation.
   if (agentStreamPlaceable(m, agentLines)) reconcileByWindows(m, agentLines);
   else reconcileByAllocation(m, agentLines);
+}
+/* The splice detector's own walk: heardPrefixWalk's tolerance
+ * (same budget, same stall semantics), also reporting the first
+ * matched stream position, so a run's interval covers exactly
+ * the words the walk matched — an anchor that starts by scanning
+ * noise does not drag the interval back over another line's
+ * span. */
+function heardRunWalk(W, H, start) {
+  const budget = Math.max(3, Math.ceil(W.length * 0.15));
+  let i = 0; let skips = 0; let firstMatch = -1; let lastMatch = -1; const matched = new Set();
+  for (let j = start; j < H.length && i < W.length; j++) {
+    if (H[j] === W[i]) { i++; matched.add(j); if (firstMatch < 0) firstMatch = j; lastMatch = j; continue; }
+    if (i + 1 < W.length && H[j] === W[i + 1] && skips + 1 <= budget) { skips += 1; i += 2; matched.add(j); if (firstMatch < 0) firstMatch = j; lastMatch = j; continue; }
+    if (i + 2 < W.length && H[j] === W[i + 2] && skips + 2 <= budget) { skips += 2; i += 3; matched.add(j); if (firstMatch < 0) firstMatch = j; lastMatch = j; continue; }
+  }
+  return { extent: i, firstMatch, lastMatch, matched };
+}
+/* A line's best coverage run anywhere in the pooled agent
+ * stream: anchors at the line's first three words (ASR can
+ * garble or drop a head), the same tolerance as the judging
+ * walks. A run counts only when it covers a real share of the
+ * line — a long line's tolerance budget can otherwise stitch a
+ * phantom run out of common words in a foreign span. Among
+ * equal covers the densest run wins, then the earliest: the
+ * run must be the line's own span, not a scan that happens to
+ * end there. */
+function bestHeardRun(W, H) {
+  let best = null;
+  for (let k = 0; k < Math.min(3, W.length); k++) {
+    for (let p = 0; p < H.length; p++) {
+      if (H[p] !== W[k]) continue;
+      const w = heardRunWalk(W.slice(k), H, p);
+      if (w.extent < 3) continue;
+      const cover = k + w.extent;
+      if (cover < Math.max(3, Math.ceil(W.length * 0.15))) continue;
+      const cand = { start: w.firstMatch, end: w.lastMatch + 1, cover, density: w.extent / (w.lastMatch + 1 - w.firstMatch), matched: w.matched };
+      if (!best || cover > best.cover
+        || (cover === best.cover && cand.density > best.density)
+        || (cover === best.cover && cand.density === best.density && cand.start < best.start)) best = cand;
+    }
+  }
+  return best;
+}
+/* Is the agent stream SPLICED — its lines interleaved into
+ * each other, so no per-line extent read from it can be trusted
+ * in either direction? Three mechanical signatures, any one
+ * enough:
+ * (S1) a line's head — a five-word window from its first eight
+ * words, matched with one word of ASR slack — recurring at
+ * stream positions the line's own best run did not itself match
+ * (the trailing disclosure-head fragment of the attempt-2
+ * record; positions, not the run's span, because a walk can
+ * stall-match a stray word past a splice and stretch its span
+ * over the very fragment the test is looking for);
+ * (S2) a line whose best run leaves its tail unheard, whose
+ * closing two words surface in the stream after a later line's
+ * run has begun (the disclosure's "can check", displaced into
+ * the long line's span);
+ * (S3) two distinct lines, each carried near-fully, whose best
+ * runs overlap in stream position — the runs of an ordered
+ * stream tile; overlapped near-full runs are interleaved by
+ * construction.
+ * Conservative throughout: a doubtful stream is spliced, and a
+ * spliced stream is judged by no pass. */
+function agentStreamSpliced(m, agentLines) {
+  const H = [];
+  for (const l of agentLines) H.push(...l.words);
+  const runs = [];
+  for (const e of (m.tool_log || [])) {
+    if (!e || e.action !== 'spoke') continue;
+    if (e.heard_seconds !== undefined) continue; // already reconciled (a retried close)
+    const dm = /^spoken (\d+(?:\.\d+)?)s$/.exec(String(e.result || ''));
+    if (!dm) continue; // voice_cut and every other shape already carry their own truth
+    const W = heardWordsOf(e.detail);
+    if (!W.length || !(parseFloat(dm[1]) > 0)) continue;
+    runs.push({ W, run: bestHeardRun(W, H) });
+  }
+  const sameText = (a, b) => a.length === b.length && a.every((w, i) => w === b[i]);
+  for (let i = 0; i < runs.length; i++) { // S1: head recurrence outside its own run
+    const { W, run } = runs[i];
+    if (W.length < 5) continue;
+    for (let k = 0; k + 5 <= Math.min(W.length, 8); k++) {
+      const probe = W.slice(k, k + 5);
+      for (let q = 0; q + 5 <= H.length; q++) {
+        let covered = 0;
+        if (run) for (let t = 0; t < 5; t++) if (run.matched.has(q + t)) covered++;
+        if (covered >= 4) continue; // the run's own matched words explain this occurrence
+        let match = 0;
+        for (let t = 0; t < 5; t++) if (H[q + t] === probe[t]) match++;
+        if (match >= 4) return true;
+      }
+    }
+  }
+  for (let i = 0; i < runs.length; i++) { // S2: closing words displaced past a later line's run
+    const { W, run } = runs[i];
+    if (!run || run.cover >= W.length) continue;
+    const b0 = W[W.length - 2]; const b1 = W[W.length - 1];
+    for (let j = i + 1; j < runs.length; j++) {
+      if (!runs[j].run) continue;
+      for (let q = runs[j].run.start; q + 1 < H.length; q++) {
+        if (H[q] === b0 && H[q + 1] === b1) return true;
+      }
+    }
+  }
+  for (let i = 0; i < runs.length; i++) { // S3: near-full runs overlapping
+    for (let j = i + 1; j < runs.length; j++) {
+      const a = runs[i]; const b = runs[j];
+      if (!a.run || !b.run || sameText(a.W, b.W)) continue;
+      if (a.run.cover < 0.9 * a.W.length || b.run.cover < 0.9 * b.W.length) continue;
+      if (Math.min(a.run.end, b.run.end) - Math.max(a.run.start, b.run.start) > 2) return true;
+    }
+  }
+  return false;
 }
 /* Can the window pass judge this stream by its stamps? Simulate
  * its claiming exactly, and trust it only when every agent line is
