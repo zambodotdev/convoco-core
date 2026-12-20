@@ -2373,7 +2373,22 @@ async function toolCloseActionItem(ctx) {
  * claim the record cannot support; every partial case (the live
  * defect's shape: an opening fragment heard, the rest cut) has
  * agent speech in the record and reconciles. Sealed receipts are
- * immutable: this applies to new seals only. */
+ * immutable: this applies to new seals only.
+ *
+ * V2 (same day, after the first hosted proof, rcpt_f0ce60bd85b5):
+ * the window pass presumes mix-time stamps. On a web-client-hosted
+ * Zoom call the vendor delivered the transcript late, as one
+ * accumulated agent stream stamped at delivery time; every window
+ * had closed before the first stamp, so all three entries sealed
+ * not-heard — including a control line spoken before any mute —
+ * while the stream's own words proved the lines were carried in
+ * order. A not-heard stamp is a claim, and a timing artifact is
+ * not evidence for it: the honesty bar cuts both ways. The
+ * reconciliation now tests whether the stream can be placed by
+ * its stamps (agentStreamPlaceable); when it cannot, entries are
+ * judged by sequential allocation over the stream's words, and a
+ * line neither pass can judge seals unstamped — never guessed at
+ * in either direction. The window pass itself is untouched. */
 function heardWordsOf(text) {
   return String(text || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
 }
@@ -2397,6 +2412,37 @@ function heardPrefixExtent(W, H) {
   }
   return i;
 }
+/* heardPrefixExtent over H starting at `start`, also reporting how
+ * many heard words the walk consumed: every word up to and
+ * including the last one that advanced the prefix. Words after the
+ * last match are not consumed — they belong to whatever the stream
+ * carries next. Same tolerance budget, same stall semantics. */
+function heardPrefixWalk(W, H, start) {
+  const budget = Math.max(3, Math.ceil(W.length * 0.15));
+  let i = 0; let skips = 0; let lastMatch = -1;
+  for (let j = start; j < H.length && i < W.length; j++) {
+    if (H[j] === W[i]) { i++; lastMatch = j; continue; }
+    if (i + 1 < W.length && H[j] === W[i + 1] && skips + 1 <= budget) { skips += 1; i += 2; lastMatch = j; continue; }
+    if (i + 2 < W.length && H[j] === W[i + 2] && skips + 2 <= budget) { skips += 2; i += 3; lastMatch = j; continue; }
+  }
+  return { extent: i, consumed: lastMatch < 0 ? 0 : lastMatch - start + 1 };
+}
+/* The stamp itself, one shape for both passes: extent 0 (judged),
+ * full coverage, or the truncated middle with its remainder. */
+function stampHeardExtent(e, durStr, dur, frac) {
+  if (frac === 0) {
+    e.heard_seconds = 0;
+    e.unplayed_seconds = dur;
+    e.result = `spoken ${durStr}s injected; not heard in the call`;
+  } else if (frac >= 0.9) {
+    e.heard_seconds = dur; // fully heard within ASR tolerance: the entry seals as before
+  } else {
+    const heardSeconds = Math.round(dur * frac * 10) / 10;
+    e.heard_seconds = heardSeconds;
+    e.unplayed_seconds = Math.round((dur - heardSeconds) * 10) / 10;
+    e.result = `spoken ${durStr}s injected; heard in the call about ${heardSeconds}s, cut off in the call`;
+  }
+}
 function reconcileSpokeHeardExtent(m) {
   if (!m || !m.vendor || m.vendor.provider !== 'recall') return;
   const transcript = Array.isArray(m.transcript) ? m.transcript : [];
@@ -2405,6 +2451,62 @@ function reconcileSpokeHeardExtent(m) {
     .map((l) => ({ ts: Date.parse(l.ts), words: heardWordsOf(l.text) }))
     .sort((a, b) => a.ts - b.ts);
   if (!agentLines.length) return; // no agent speech in the record: no evidence either way
+  // Two transcript shapes reach this point. In the mix-time shape
+  // the vendor stamps each line as the call hears it, and the
+  // window pass attributes lines to entries by those stamps. In
+  // the delivery-stamped shape (proven live on a web-client-hosted
+  // Zoom call, rcpt_f0ce60bd85b5) the agent stream arrives after
+  // the call as one accumulated segment stamped at delivery: no
+  // stamp falls inside any injection window, and the window pass
+  // stamped every entry not-heard off that timing artifact — an
+  // over-claim in the negative direction, when the stream's own
+  // words prove the lines were carried in order. That shape is
+  // judged by its words instead: sequential allocation.
+  if (agentStreamPlaceable(m, agentLines)) reconcileByWindows(m, agentLines);
+  else reconcileByAllocation(m, agentLines);
+}
+/* Can the window pass judge this stream by its stamps? Simulate
+ * its claiming exactly, and trust it only when every agent line is
+ * claimed inside some window AND no plain entry the windows leave
+ * wholly unheard has its words demonstrably present in the stream
+ * — the signatures of a delivery-stamped or segment-merged record,
+ * where the stamps carry no mix-time information. Any doubt falls
+ * to allocation, which is order-faithful for distinct lines; the
+ * reverse error (trusting stamps the record does not support) is
+ * the one that produced false not-heard stamps. */
+function agentStreamPlaceable(m, agentLines) {
+  let cursor = 0; let windowOpen = 0; let counted = 0;
+  const pools = [];
+  for (const e of (m.tool_log || [])) {
+    if (!e || e.action !== 'spoke') continue;
+    const entryMs = Date.parse(e.ts);
+    const windowClose = isFinite(entryMs) ? entryMs + 250 : Infinity;
+    const heard = [];
+    while (cursor < agentLines.length && agentLines[cursor].ts <= windowClose) {
+      if (agentLines[cursor].ts > windowOpen) { heard.push(...agentLines[cursor].words); counted++; }
+      cursor++;
+    }
+    if (isFinite(entryMs)) windowOpen = entryMs;
+    pools.push({ e, heard });
+  }
+  if (counted < agentLines.length) return false;
+  const allWords = [];
+  for (const l of agentLines) allWords.push(...l.words);
+  for (const { e, heard } of pools) {
+    if (e.heard_seconds !== undefined) continue; // already reconciled (a retried close)
+    const dm = /^spoken (\d+(?:\.\d+)?)s$/.exec(String(e.result || ''));
+    if (!dm) continue; // voice_cut and every other shape already carry their own truth
+    const dur = parseFloat(dm[1]);
+    const W = heardWordsOf(e.detail);
+    if (!(dur > 0) || !W.length) continue;
+    if (heardPrefixExtent(W, heard) === 0 && heardPrefixExtent(W, allWords) > 0) return false;
+  }
+  return true;
+}
+/* The mix-time pass: each plain spoke entry is measured against
+ * the agent-attributed lines that start inside its own injection
+ * window. Unchanged from the original Defect B fix. */
+function reconcileByWindows(m, agentLines) {
   let cursor = 0; // agent lines are claimed in order, each by one entry's window
   let windowOpen = 0; // the transcript holds only this meeting's lines
   for (const e of (m.tool_log || [])) {
@@ -2441,6 +2543,66 @@ function reconcileSpokeHeardExtent(m) {
       e.unplayed_seconds = Math.round((dur - heardSeconds) * 10) / 10;
       e.result = `spoken ${dm[1]}s injected; heard in the call about ${heardSeconds}s, cut off in the call`;
     }
+  }
+}
+/* Sequential allocation: the delivery-stamped shape. The agent
+ * stream is one ordered word stream; allocate it against the
+ * injected lines in injection order, advancing a cursor — each
+ * line's heard extent is the word-prefix coverage of the stream
+ * remaining at the cursor, under the same ASR tolerance as the
+ * window pass. A line the stream carries in full seals whole; a
+ * line the stream carries only as a prefix seals at that prefix
+ * (the platform-mute shape, in a stream accumulated from the mix);
+ * a line with nothing allocated seals not-heard ONLY when the
+ * record judges it — the stream ran out before it, or the stream
+ * demonstrably continues with a later line. When neither holds
+ * (the stream at the cursor matches no line at all: a garbled or
+ * spliced segment), the entry seals UNSTAMPED rather than guessed
+ * at in either direction. Non-plain spoke entries (voice_cut)
+ * already carry their own truth and are never stamped here, but
+ * their heard words sit in the stream, so the cursor walks past
+ * them to stay aligned for later entries. Allocation reads the
+ * stream in transcript order and assumes distinct line texts; a
+ * record that repeats one text verbatim (the same line injected
+ * twice, the first cut) cannot be separated by content alone and
+ * is judged by the window pass whenever its stamps allow — that
+ * is this pass's documented limit, never a silent one. */
+function reconcileByAllocation(m, agentLines) {
+  const H = [];
+  for (const l of agentLines) H.push(...l.words);
+  const entries = (m.tool_log || []).filter((e) => e && e.action === 'spoke');
+  let cursor = 0; // stream words before the cursor are allocated
+  for (let idx = 0; idx < entries.length; idx++) {
+    const e = entries[idx];
+    const W = heardWordsOf(e.detail);
+    const dm = /^spoken (\d+(?:\.\d+)?)s$/.exec(String(e.result || ''));
+    if (!dm || !W.length) {
+      // voice_cut and every other shape already carry their own
+      // truth; walk past the words they did get heard so the
+      // cursor stays aligned for the entries after them.
+      if (W.length) cursor += heardPrefixWalk(W, H, cursor).consumed;
+      continue;
+    }
+    const dur = parseFloat(dm[1]);
+    if (!(dur > 0)) continue;
+    const walk = heardPrefixWalk(W, H, cursor);
+    cursor += walk.consumed;
+    if (e.heard_seconds !== undefined) continue; // already reconciled (a retried close)
+    if (walk.extent > 0) { stampHeardExtent(e, dm[1], dur, walk.extent / W.length); continue; }
+    // Extent 0: stamp not-heard only on a judgment (see above).
+    let judged = cursor >= H.length;
+    for (let j = idx + 1; j < entries.length && !judged; j++) {
+      const ej = entries[j];
+      if (ej.heard_seconds !== undefined) continue;
+      if (!/^spoken (\d+(?:\.\d+)?)s$/.test(String(ej.result || ''))) continue;
+      const Wj = heardWordsOf(ej.detail);
+      if (!Wj.length) continue;
+      const wj = heardPrefixWalk(Wj, H, cursor);
+      if (wj.extent >= 1 && wj.extent * 2 >= Wj.length) judged = true;
+    }
+    if (judged) stampHeardExtent(e, dm[1], dur, 0);
+    // Unjudged: the entry seals unstamped — the record cannot say
+    // whether the call heard this line, so it does not guess.
   }
 }
 
