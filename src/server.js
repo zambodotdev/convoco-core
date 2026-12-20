@@ -959,6 +959,28 @@ function askUser(checkoutUrl) {
   return { say: ASK_TEMPLATE.split('{checkout_url}').join(checkoutUrl), url: checkoutUrl };
 }
 
+/** The pre-pay pair (deep swarm argue 1220, S-1): a bare activate call
+ *  on a room whose pool still has free meetings left (the x402
+ *  discovery flow's step 1, or a pre-authorized early pay) must never
+ *  serve the spent-pool sentences above — they state as fact that the
+ *  host used meetings they have not used. These templates state the
+ *  truth instead: the count remaining, and that paying now is a
+ *  choice, not a wall. They ride ONLY the direct-activate 402 when
+ *  effectiveFreeLeft > 0; the spent-pool body is byte-unchanged, and
+ *  the join paywall (which fires only when the pool is spent) never
+ *  sees them. */
+const PREPAY_NOTIFICATION_TEMPLATE = 'You still have {n} free Convoco {meetings} left, and none of them is used up. Keeping this room is $29/month if you want it paid now: {checkout_url}, one tap and the room is paid. Your free meetings stay yours either way.';
+const PREPAY_ASK_TEMPLATE = 'You still have {n} free Convoco {meetings} left, so nothing has run out and you do not have to pay anything yet. If you want this room paid now anyway, keeping it is $29/month: {checkout_url}. Say "allow" and tap the link, one tap and the room is paid; or use your free meetings first, paying can wait.';
+function prepayText(template, checkoutUrl, left) {
+  return template
+    .split('{n}').join(String(left))
+    .split('{meetings}').join(left === 1 ? 'meeting' : 'meetings')
+    .split('{checkout_url}').join(checkoutUrl);
+}
+function prepayAskUser(checkoutUrl, left) {
+  return { say: prepayText(PREPAY_ASK_TEMPLATE, checkoutUrl, left), url: checkoutUrl };
+}
+
 /** L-2, the meeting-3 conversion moment (2026-12-18): the plan-warning
  *  fact the room's agent-facing state gains the moment the host's free
  *  pool is spent. Server-side truth only: the count comes from the
@@ -1073,14 +1095,23 @@ const UPGRADE_NOTIFICATIONS = {
   receipt_history: 'Your Convoco room is on the free plan, so your history here is your most recent receipts, and every one of them keeps verifying at its public link. The full history, the wrap archive, and the one-file export are part of the paid room, $29/month: {checkout_url}, one tap and all of it opens.',
 };
 
-function buildUpgradeEvent(room, what) {
+function buildUpgradeEvent(room, what, opts) {
   const kind = what || 'free_meetings';
   const checkoutUrl = `${BASE_URL}/upgrade?room=${room.slug}&reason=meeting4`;
-  const noteTemplate = UPGRADE_NOTIFICATIONS[kind] || NOTIFICATION_TEMPLATE;
+  // S-1 (deep swarm argue 1220): the prepay variant exists for exactly
+  // one caller — the direct-activate 402 while the pool still has free
+  // meetings. Every other caller (the join paywall, the capability
+  // refusals) reaches this builder only when its own gate has already
+  // established the spent state, and gets the spent bytes unchanged.
+  const prepay = !!(opts && opts.prepay) && kind === 'free_meetings';
+  const left = effectiveFreeLeft(room);
+  const noteTemplate = prepay ? PREPAY_NOTIFICATION_TEMPLATE : (UPGRADE_NOTIFICATIONS[kind] || NOTIFICATION_TEMPLATE);
+  const noteText = prepay ? prepayText(noteTemplate, checkoutUrl, left) : noteTemplate.replace('{checkout_url}', checkoutUrl);
   const event = {
-    type: 'upgrade_required',
-    what_ran_out: kind,
+    type: prepay ? 'upgrade_available' : 'upgrade_required',
+    what_ran_out: prepay ? 'nothing_yet' : kind,
     meetings_used: 3 - effectiveFreeLeft(room),
+    ...(prepay ? { free_meetings_left: left } : {}),
     free_meetings_total: 3,
     price: { amount_usd: 29, currency: 'USD', interval: 'month', per: 'host', covers: PAID_COVERS },
     agent_pay_contract: `${BASE_URL}/agent-pay.json`,
@@ -1104,7 +1135,7 @@ function buildUpgradeEvent(room, what) {
         notification: {
           required: true,
           surface_verbatim: true,
-          text: noteTemplate.replace('{checkout_url}', checkoutUrl),
+          text: noteText,
         },
       },
     },
@@ -1113,7 +1144,7 @@ function buildUpgradeEvent(room, what) {
   // The ask rides the free-meetings wall only: it is the sentence for
   // the moment the pool empties. The capability refusals (agent_team,
   // receipt_history) keep their own notification text and no ask_user.
-  if (kind === 'free_meetings') event.ask_user = askUser(checkoutUrl);
+  if (kind === 'free_meetings') event.ask_user = prepay ? prepayAskUser(checkoutUrl, left) : askUser(checkoutUrl);
   return event;
 }
 
@@ -2685,6 +2716,21 @@ async function activateRoom(req, room) {
     }
     noteFail(actKey, 10 * 60 * 1000);
     return { status: 400, body: { error: 'invalid_payment_proof', detail: 'The payment proof was not understood. Send the x402 envelope: base64 JSON with x402Version and payload.authorization carrying the payment authorization (its nonce at payload.authorization.nonce); mode may be "live" or omitted. Test proofs never settle here.' } };
+  }
+  // S-1 (deep swarm argue 1220): branch on the pool. A bare activate
+  // with free meetings left is a discovery or early-pay call, not a
+  // wall: it gets the truthful pre-pay body. Only a spent pool gets
+  // the spent-pool body, byte-identical to before this branch existed.
+  if (effectiveFreeLeft(room) > 0) {
+    return {
+      status: 402,
+      body: {
+        x402Version: 1,
+        error: 'prepay_available',
+        event: buildUpgradeEvent(room, 'free_meetings', { prepay: true }),
+        accepts: [x402Requirements(room)],
+      },
+    };
   }
   return {
     status: 402,
@@ -5558,9 +5604,16 @@ ${checkBlock}
     // it is a framing, not a new disclosure. Verification state is
     // recomputed the same way, so a tampered container renders the
     // same HASH MISMATCH truth here, banner semantics identical. The
-    // page closes with one door, in the guest's frame. The host
-    // shares it with one tap from the room page; the agent posts it
-    // in the meeting chat when the host says "send that to <guest>".
+    // host shares it with one tap from the room page; the agent posts
+    // it in the meeting chat when the host says "send that to <guest>".
+    // L5-20 (deep swarm argue 1220, superseding the SPEC-2/C3 guest
+    // door of the found-and-paid pass): the guest copy is the exact
+    // document a host hands a client as proof of work, so it carries
+    // NO vendor signup CTA and NO pricing — top and bottom doors the
+    // earlier passes shipped are stripped. Exactly one neutral
+    // attribution line remains: "Receipt issued by Convoco ·
+    // convoco.tech". The host's own full verify page above is
+    // untouched by this ruling.
     const recGuest = path.match(/^\/receipts\/([^/]+)\/guest$/);
     if (req.method === 'GET' && recGuest) {
       const r = store.receipts.get(recGuest[1]);
@@ -5608,16 +5661,12 @@ ${checkBlock}
 ${(g.wrap.decisions || []).length ? `<h3>Decisions</h3><ul style="margin:0 0 10px;padding-left:20px">${g.wrap.decisions.map((d) => `<li style="margin:4px 0">${esc(d)}</li>`).join('')}</ul>` : ''}
 ${(g.wrap.action_items || []).length ? `<h3>Action items</h3><ul class="rc-items">${g.wrap.action_items.map((a) => `<li><span class="rc-owner">${esc(a.owner)}</span><span>${esc(a.task)}</span></li>`).join('')}</ul>` : ''}
 <p class="muted" style="margin-bottom:0">Submitted by ${esc(g.wrap.submitted_by)} · revision ${esc(g.wrap.revision)} · ${esc(fmtStamp(g.wrap.submitted_at))}${g.wrap.revision > 1 ? ' · earlier revisions were replaced by the agent before this receipt was issued, every submission and replacement is an entry in the verified list on the full receipt' : ''}</p></div>` : '';
-      const doorLine = g.wrap
-        ? `This meeting was run by ${esc(first)}’s own agent, and the wrap above is its work, sealed. Your agent can run yours.`
-        : `This meeting was run by ${esc(first)}’s own agent, and the record above is its work, sealed. Your agent can run yours.`;
       const inner = `<div class="rc-page">${hero}
-<p style="margin:16px 0 0;font-size:1.05rem">Your agent can run yours. <a href="/claim">Claim your room</a></p>
 <p class="muted">This is the guest copy of this meeting's receipt: the same sealed record ${esc(first)} holds, framed for the people who were in the room. The full receipt, with the AER-1 math and what the receipt does and does not cover, lives on <a href="/receipts/${esc(r.receipt_id)}">its verify page</a>.</p>
 <h2>What the agent did</h2>
 <div class="card"><ol class="rc-tl">${tl}</ol></div>
 ${wrapBlock}
-<div class="rc-door"><p style="margin:0 0 4px;font-size:1.05rem">${doorLine}</p><p class="muted" style="margin:0 0 4px">First 3 meetings free, up to an hour each, no card. Then $29/month per host. Guests always free.</p><a class="rc-btn rc-btn-block" href="/claim">Claim your room</a></div>
+<p class="muted">Receipt issued by Convoco · convoco.tech</p>
 <p class="muted">Receipt ${esc(r.receipt_id)} · Issued ${esc(fmtStamp(r.issued_at))} · Generated by Convoco from its own server-side log, the agent never writes entries.</p>
 </div>`;
       return send(res, 200, pageShell(`Convoco receipt ${r.receipt_id} · guest copy`, inner), 'html', robots);
