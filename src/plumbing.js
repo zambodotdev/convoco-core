@@ -214,8 +214,9 @@ class LocalSimulatedAdapter {
 /* webhook endpoint registered at Create Bot and are appended by       */
 /* ingestEvent() (invoked from the server's ingest route); whatever    */
 /* the webhook missed is harvested from the final transcript download  */
-/* in endMeeting(). The adapter is STATELESS: the bot id and the       */
-/* recording pointers live on the meeting record (meeting.vendor),     */
+/* in the post-end harvest (harvestTranscript). The adapter is          */
+/* STATELESS: the bot id and the recording pointers live on the        */
+/* meeting record (meeting.vendor),                                    */
 /* so either build may construct it per request.                       */
 /*                                                                     */
 /* Honest edges, by design:                                            */
@@ -1082,38 +1083,93 @@ class RecallPlumbingAdapter {
     return added;
   }
 
+  /* End, split in two (Defect A fix, 2026-12-20): endMeeting does
+   * ONLY the leave and stamps the harvest pending on the meeting
+   * record; the harvest itself is harvestTranscript +
+   * harvestArtifacts, which the server drives in the background the
+   * moment the end lands (harvestMeetingEnd runs both, for the
+   * operator paths that still answer with the harvested pointers).
+   * The synchronous version held the end_meeting response — and, in
+   * the Worker build, every other request queued behind it in the
+   * room's Durable Object — for the full vendor harvest, minutes on
+   * a real call, so an agent on a normal timeout watched the end
+   * "fail" while it had already succeeded (live-fire run,
+   * rcpt_f4f9ee2df183: the end landed server-side in ~3s, the
+   * response never arrived inside a 60s client timeout, and a
+   * context read issued during the window took 39.7s). The harvest
+   * state lives on meeting.vendor.harvest so it survives a restart:
+   * { state: 'pending', phase: 'transcript' | 'artifacts',
+   * started_at } and, once both phases have run, { state:
+   * 'complete', completed_at }. */
   async endMeeting(meeting) {
     const ended_at = new Date().toISOString();
     const botId = meeting && meeting.vendor && meeting.vendor.bot_id;
     if (this.configured && botId) {
       await this._leaveQuiet(botId);
-      // Harvest: whatever the realtime webhook missed (including, on a
-      // route with no public ingest, EVERYTHING) lands from the final
-      // transcript download, deduped against what already arrived.
-      const deadline = Date.now() + this.harvestTimeoutMs;
-      for (;;) {
-        try {
-          const cur = await this._req('GET', `/api/v1/bot/${botId}/`);
-          const rec = cur && cur.recordings && cur.recordings[0];
-          const shortcuts = (rec && rec.media_shortcuts) || {};
-          if (rec && rec.id) meeting.vendor.recording_id = rec.id;
-          if (shortcuts.video_mixed && shortcuts.video_mixed.data && shortcuts.video_mixed.data.download_url) meeting.vendor.video_download_url = shortcuts.video_mixed.data.download_url;
-          const tUrl = shortcuts.transcript && shortcuts.transcript.data && shortcuts.transcript.data.download_url;
-          if (tUrl) {
-            meeting.vendor.transcript_download_url = tUrl;
-            const res = await this._fetch(tUrl);
-            if (res.ok) { this._mergeTranscript(meeting, await res.json()); break; }
-          }
-        } catch (_) { /* harvest is best-effort; the leave already happened */ }
-        if (Date.now() > deadline) break;
-        await sleep(3000);
-      }
-      // Separate artifacts (per-participant videos + the dedicated
-      // Screen Share Video) process on their own clock; harvest them
-      // into the same vendor record.
-      await this._harvestSeparateVideos(meeting);
+      meeting.vendor.harvest = { state: 'pending', phase: 'transcript', started_at: ended_at };
     }
     return { ended_at };
+  }
+
+  /* Phase 1 of the post-end harvest: whatever the realtime webhook
+   * missed (including, on a route with no public ingest, EVERYTHING)
+   * lands from the final transcript download, deduped against what
+   * already arrived, plus the mixed recording pointers. Bounded by
+   * harvestTimeoutMs exactly as the synchronous harvest was: a
+   * vendor serving no recording closes the phase at the deadline
+   * with nothing claimed. Idempotent — safe to re-drive after a
+   * restart; the merge dedupes and the pointers simply re-store. */
+  async harvestTranscript(meeting) {
+    const v = meeting && meeting.vendor;
+    const botId = v && v.bot_id;
+    if (!this.configured || !botId) {
+      if (v && v.harvest && v.harvest.phase === 'transcript') v.harvest.phase = 'artifacts';
+      return { ok: false, reason: 'no_bot' };
+    }
+    const deadline = Date.now() + this.harvestTimeoutMs;
+    for (;;) {
+      try {
+        const cur = await this._req('GET', `/api/v1/bot/${botId}/`);
+        const rec = cur && cur.recordings && cur.recordings[0];
+        const shortcuts = (rec && rec.media_shortcuts) || {};
+        if (rec && rec.id) v.recording_id = rec.id;
+        if (shortcuts.video_mixed && shortcuts.video_mixed.data && shortcuts.video_mixed.data.download_url) v.video_download_url = shortcuts.video_mixed.data.download_url;
+        const tUrl = shortcuts.transcript && shortcuts.transcript.data && shortcuts.transcript.data.download_url;
+        if (tUrl) {
+          v.transcript_download_url = tUrl;
+          const res = await this._fetch(tUrl);
+          if (res.ok) { this._mergeTranscript(meeting, await res.json()); break; }
+        }
+      } catch (_) { /* harvest is best-effort; the leave already happened */ }
+      if (Date.now() > deadline) break;
+      await sleep(3000);
+    }
+    if (v.harvest && v.harvest.phase === 'transcript') v.harvest.phase = 'artifacts';
+    return { ok: true };
+  }
+
+  /* Phase 2: the separate artifacts (per-participant videos + the
+   * dedicated Screen Share Video) process on their own clock;
+   * harvest them into the same vendor record, then close the
+   * harvest out. The receipt never waits on this phase — the
+   * container carries no vendor pointers; the host's meeting list
+   * serves them, with video_separate_complete telling the truth
+   * about the set, and the re-harvest route finishes a partial set
+   * later, exactly as before. */
+  async harvestArtifacts(meeting) {
+    const v = meeting && meeting.vendor;
+    await this._harvestSeparateVideos(meeting);
+    if (v && v.harvest && v.harvest.state === 'pending') { v.harvest.state = 'complete'; v.harvest.completed_at = new Date().toISOString(); }
+    return { ok: true };
+  }
+
+  /* Both phases, in order — the passive recorder's stop answers
+   * WITH the harvested pointers, so it runs the whole harvest
+   * before responding, exactly as the old synchronous end did. */
+  async harvestMeetingEnd(meeting) {
+    await this.harvestTranscript(meeting);
+    await this.harvestArtifacts(meeting);
+    return { ok: true };
   }
 
   /* One separate-artifact sweep: the list endpoint returns one
@@ -1348,12 +1404,15 @@ class RecallPlumbingAdapter {
 
   /* Stop the passive recorder and harvest its recording: the leave
    * and both harvests (final transcript + mixed pointers, then the
-   * separate artifacts on the stability poller) are endMeeting's,
-   * run against the handle's meeting-shaped record. Returns the
-   * recording pointers the operator route answers with. */
+   * separate artifacts on the stability poller) are the end
+   * sequence's — endMeeting's leave, then harvestMeetingEnd's two
+   * phases — run against the handle's meeting-shaped record.
+   * Returns the recording pointers the operator route answers
+   * with. */
   async stopPassiveRecorder(handle) {
     if (!handle || !handle.meeting) throw new Error('Passive recorder: no recorder handle to stop.');
     await this.endMeeting(handle.meeting);
+    await this.harvestMeetingEnd(handle.meeting);
     const v = handle.meeting.vendor || {};
     handle.status = 'stopped';
     return {

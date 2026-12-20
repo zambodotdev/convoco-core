@@ -70,6 +70,7 @@ function configure(env) {
     ['ingest' + 'Secret']: PLUMBING_INGEST_SECRET,
     botVariant: env.RECALL_BOT_VARIANT,
     joinTimeoutMs: env.RECALL_JOIN_TIMEOUT_MS ? parseInt(env.RECALL_JOIN_TIMEOUT_MS, 10) : undefined,
+    harvestTimeoutMs: env.RECALL_HARVEST_MS ? parseInt(env.RECALL_HARVEST_MS, 10) : undefined,
     separateHarvestTimeoutMs: env.RECALL_SEPARATE_HARVEST_MS ? parseInt(env.RECALL_SEPARATE_HARVEST_MS, 10) : undefined,
     separateHarvestPollMs: env.RECALL_SEPARATE_POLL_MS ? parseInt(env.RECALL_SEPARATE_POLL_MS, 10) : undefined,
     ttsProvider: env.PLUMBING_TTS_PROVIDER || '',
@@ -852,6 +853,14 @@ function settleMeeting(m, room) {
   // meeting sat past its cap for 65+ minutes because the one-shot flag
   // short-circuited every later settle — the cap branch never ran.
   if (m.count_settled) return;
+  // While the post-end harvest is still in its transcript phase the
+  // counting evidence is not final — the harvest carries the host
+  // lines the realtime webhook missed, and settling now could seal
+  // a not-counted verdict the full record contradicts. Defer: the
+  // settle runs on the first observation after the phase lands,
+  // and close_and_issue_receipt awaits the phase before settling,
+  // so the receipt's count is never early (Defect A fix).
+  if (harvestPending(m) && harvestState(m).phase === 'transcript') return;
   if (m.status === 'live' && Date.now() - new Date(m.started_at).getTime() < 300 * 1000) return; // short of the counting line; may still cross it
   const endMs = m.ended_at ? new Date(m.ended_at).getTime() : Date.now();
   const durS = (endMs - new Date(m.started_at).getTime()) / 1000;
@@ -1931,6 +1940,77 @@ async function toolAdmitGuest(ctx) {
   logTool(m, { action: 'admitted_guest', detail: `Admitted guest ${guest}`, instructed_by: 'host', instruction_source: 'host_evidenced', result: 'admitted', ...(hostEvidence ? { instruction_channel: hostEvidence.channel, instruction_line: capStr(hostEvidence.text, 500) } : {}) });
   return { admitted: true, guest };
 }
+/* ---------------- the post-end harvest driver (Defect A fix) ----------------
+ * end_meeting used to await the vendor harvest inside the request:
+ * on a real call the harvest runs minutes, so the response blew
+ * past any normal client timeout while the end had already landed
+ * server-side — and in the Worker build every other request queues
+ * behind the running one in the room's Durable Object, so the whole
+ * room stalled with it (live-fire run, 2026-12-20: the end was
+ * recorded in ~3s, the response never arrived inside 60s, a context
+ * read issued during the window took 39.7s, a transcript read
+ * timed out). Now the end responds the moment the leave lands; the
+ * harvest runs in the background, in two phases — the transcript
+ * first (the counting evidence and the meeting's transcript of
+ * record), then the separate-video artifacts (pointers only; the
+ * receipt container never carries them). Background jobs are
+ * registered here and drained by the runtime shell (the Worker
+ * entry hands them to waitUntil, so the Durable Object outlives
+ * them; the Node build's event loop simply runs them). The harvest
+ * state rides the meeting record (meeting.vendor.harvest), so a
+ * restart mid-harvest loses nothing: close_and_issue_receipt waits
+ * out phase 1 — driving it inline if no live driver remains — so a
+ * receipt never seals on a pre-harvest record, and settleMeeting
+ * defers the counting settle while phase 1 is pending, so the
+ * count never settles on partial evidence either. */
+const backgroundJobs = [];
+function registerBackground(p) {
+  backgroundJobs.push(p);
+  const done = () => { const i = backgroundJobs.indexOf(p); if (i >= 0) backgroundJobs.splice(i, 1); };
+  p.then(done, done);
+}
+function drainBackground() { return backgroundJobs.splice(0); }
+const harvestDrivers = new Map(); // meeting_id -> { transcript, all }
+function harvestState(m) { return (m && m.vendor && m.vendor.harvest) || null; }
+function harvestPending(m) { const h = harvestState(m); return !!h && h.state === 'pending'; }
+function driveArtifacts(m) {
+  const run = (async () => {
+    try { await plumbing.harvestArtifacts(m); } catch (_) { /* best-effort, like the harvest itself */ }
+    try { store.save(); } catch (_) { /* persistence never breaks the record */ }
+  })();
+  registerBackground(run);
+  return run;
+}
+function kickHarvest(m) {
+  if (!harvestPending(m) || typeof plumbing.harvestTranscript !== 'function') return false;
+  const transcript = (async () => {
+    try { await plumbing.harvestTranscript(m); } catch (_) { /* best-effort */ }
+    try { store.save(); } catch (_) { /* persistence never breaks the record */ }
+  })();
+  const all = transcript.then(() => driveArtifacts(m));
+  harvestDrivers.set(m.meeting_id, { transcript, all });
+  all.then(() => { const d = harvestDrivers.get(m.meeting_id); if (d && d.all === all) harvestDrivers.delete(m.meeting_id); });
+  registerBackground(all);
+  return true;
+}
+/** Wait until the meeting's transcript harvest (phase 1) has run:
+ *  the receipt's counting evidence and transcript of record are not
+ *  final before it. A live driver is awaited; if none is running
+ *  (the process restarted mid-harvest) phase 1 is driven inline,
+ *  bounded by the harvest's own window, and phase 2 is handed to
+ *  the background so the artifacts still land. */
+async function awaitTranscriptHarvest(m) {
+  if (!harvestPending(m)) return;
+  const d = harvestDrivers.get(m.meeting_id);
+  if (d && d.transcript) { try { await d.transcript; } catch (_) { /* the driver's own catches already ran */ } }
+  const h = harvestState(m);
+  if (h && h.state === 'pending' && h.phase === 'transcript' && typeof plumbing.harvestTranscript === 'function') {
+    try { await plumbing.harvestTranscript(m); } catch (_) { /* best-effort */ }
+    try { store.save(); } catch (_) { /* persistence never breaks the record */ }
+    if (harvestPending(m)) driveArtifacts(m);
+  }
+}
+
 async function toolEndMeeting(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'live') {
@@ -1950,8 +2030,22 @@ async function toolEndMeeting(ctx) {
   }
   const em = await plumb(() => plumbing.endMeeting(m)); if (em.err) return em.err; const r = em.res;
   m.status = 'ended'; m.ended_at = r.ended_at;
-  logTool(m, { action: 'ended', detail: 'Meeting ended on host instruction', instructed_by: 'host', instruction_source: 'host_evidenced', result: 'ended', ...(endEvidence ? { instruction_channel: endEvidence.channel, instruction_line: capStr(endEvidence.text, 500) } : {}) });
-  return { ended_at: m.ended_at, meeting_id: m.meeting_id };
+  // The 'ended' entry is stamped with the TRUE ended_at, not the
+  // moment the entry happens to seal: while the harvest ran
+  // synchronously the seal lagged the end by minutes, and the entry
+  // read as if the meeting had ended when the vendor finished, not
+  // when it ended (Defect A, secondary). No entry can land after
+  // this one (the status flips here and post-end actions refuse),
+  // so the stamp cannot misorder the log.
+  logTool(m, { ts: m.ended_at, action: 'ended', detail: 'Meeting ended on host instruction', instructed_by: 'host', instruction_source: 'host_evidenced', result: 'ended', ...(endEvidence ? { instruction_channel: endEvidence.channel, instruction_line: capStr(endEvidence.text, 500) } : {}) });
+  // The harvest runs in the background from here (Defect A): the
+  // response below is the end's whole contract — recorded, bot
+  // dismissed — and record_finalizing says the vendor record is
+  // still settling. close_and_issue_receipt waits the transcript
+  // phase out, so the receipt always seals the final record.
+  const finalizing = kickHarvest(m);
+  store.save();
+  return { ended_at: m.ended_at, meeting_id: m.meeting_id, ...(finalizing ? { record_finalizing: true } : {}) };
 }
 async function toolSwitchCohost(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
@@ -2234,6 +2328,16 @@ async function toolCloseAndIssueReceipt(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
   if (m.status !== 'ended') return { error: 'meeting_not_ended', detail: 'Call end_meeting first (host instruction required); the receipt issues from the ended meeting\'s log.' };
   if (m.receipt_id) { const existing = store.receipts.get(m.receipt_id); const pw0 = planWarning(ctx.room); return pw0 ? { receipt: existing, plan_warning: pw0 } : { receipt: existing }; }
+  // The receipt seals the meeting's FINAL record: if the post-end
+  // harvest is still in its transcript phase, wait it out (driving
+  // it inline if its background driver is gone) before settling or
+  // sealing — never a receipt built on a pre-harvest record, and
+  // never a count settled on partial evidence (Defect A fix).
+  await awaitTranscriptHarvest(m);
+  // The await above is the one yield in this handler: a concurrent
+  // close can have issued the receipt while this call waited, so
+  // the exactly-once check runs again before issuing.
+  if (m.receipt_id) { const existing = store.receipts.get(m.receipt_id); const pw0 = planWarning(ctx.room); return pw0 ? { receipt: existing, plan_warning: pw0 } : { receipt: existing }; }
   const room = ctx.room;
   // Meeting counter (§5.3): settled here if no earlier interaction
   // settled it — the spend happened at minute 5 either way; the
@@ -2281,7 +2385,7 @@ const TOOLS = [
   { name: 'pull_up', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/pull-up' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, url: { type: 'string', description: 'The URL of the page, document, or result to put on the shared screen.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'url'] }, description: 'Put a URL, document, or result on the shared screen.', handler: toolPullUp },
   { name: 'run_check', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/checks' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, claim: { type: 'string', description: 'The claim to check, stated exactly as it was made.' }, source_url: { type: 'string', description: 'The source URL to check the claim against; with no fetchable source the verdict is could_not_verify.' }, instructed_by: { type: 'string', description: 'Who instructed this action, when a host instruction prompted it; carried on the receipt as provenance.' } }, required: ['meeting_id', 'claim'] }, description: 'Check a claim against a source. Verdicts: confirmed | could_not_verify. A claim the source does not carry is could_not_verify, never a guess in either direction: contradiction is never inferred from absence. No source or no browsing = could_not_verify.', handler: toolRunCheck },
   { name: 'admit_guest', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/admit' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, guest: { type: 'string', description: 'The name of the waiting guest to admit, as the host named them.' } }, required: ['meeting_id', 'guest'] }, description: 'Admit a waiting guest. Host-only guardrail: the guest must be host-named (start flow or live instruction).', handler: toolAdmitGuest },
-  { name: 'end_meeting', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/end' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' } }, required: ['meeting_id'] }, description: 'End the meeting. Co-host only. Host-only guardrail: requires a host instruction in transcript/chat within the preceding 60 seconds.', handler: toolEndMeeting },
+  { name: 'end_meeting', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/end' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' } }, required: ['meeting_id'] }, description: 'End the meeting. Co-host only. Host-only guardrail: requires a host instruction in transcript/chat within the preceding 60 seconds. Returns as soon as the end is recorded and your agent has left the call: the vendor harvest that completes the meeting record runs in the background (record_finalizing: true while it does), and close_and_issue_receipt waits for it, so the receipt always seals the final record.', handler: toolEndMeeting },
   { name: 'switch_cohost', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/switch-cohost' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, agent_label: { type: 'string', description: 'The label of the team agent already in this meeting who takes over as co-host.' } }, required: ['meeting_id', 'agent_label'] }, description: 'Hand the co-host controls to a team agent already in this meeting. Co-host only, and only on a host instruction (transcript/chat within 60 seconds) that asks for the switch and names the next co-host. The switch lands on the receipt; you drop to team.', handler: toolSwitchCohost },
   { name: 'submit_wrap', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/wrap' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, summary: { type: 'string', description: 'Your summary of the meeting, up to 4000 characters.' }, decisions: { type: 'array', items: { type: 'string' }, description: 'The decisions made in the meeting: up to 25, each up to 500 characters.' }, action_items: { type: 'array', items: { type: 'object', properties: { owner: { type: 'string', description: 'The person or agent who owns this action item.' }, task: { type: 'string', description: 'What the owner is to do.' } }, required: ['owner', 'task'] }, description: 'The action items from the meeting: up to 25, each with an owner and a task.' } }, required: ['meeting_id', 'summary'] }, description: 'Submit the meeting wrap, your summary, the decisions, and the action items, at the end of every meeting, before end_meeting. The wrap is YOUR authored content: Convoco labels it "submitted by the agent, sealed by Convoco", binds its sha256 into the receipt\'s entry chain, and renders it in its own section of the receipt, never as Convoco-verified fact (the entries are Convoco\'s log; the wrap is what you said). Co-host only. One wrap per meeting; submit again to revise, the revision replaces it and the supersession is recorded as an entry. Caps: summary \u2264 4000 chars, \u2264 25 decisions (\u2264 500 each), \u2264 25 action items (owner \u2264 200, task \u2264 1000), \u2264 10 submissions per meeting; an out-of-shape wrap is refused whole, never truncated.', handler: toolSubmitWrap },
   { name: 'close_action_item', https: { method: 'POST', path: '/api/v1/meetings/{meeting_id}/close-action-item' }, input_schema: { type: 'object', properties: { meeting_id: { type: 'string', description: 'The meeting id returned by join_meeting.' }, item_id: { type: 'string', description: 'The item id exactly as get_room_context lists it in open_action_items.' }, outcome: { type: 'string', description: 'The evidence the item is done (the file, the link, the shipped thing), up to 500 characters.' } }, required: ['meeting_id', 'item_id', 'outcome'] }, description: 'Close an action item from an earlier meeting in this room, in THIS live meeting, when your host confirms it is done. The item_id is exactly as get_room_context lists it in open_action_items; outcome is the evidence (what proves it is done: the file, the link, the shipped thing), up to 500 characters. The closure is Convoco\u2019s ledger write: it lands on this meeting\u2019s receipt as an action_item_closed entry committed by its own AER-1 receipt, with your evidence carried in the entry labeled as submitted by you. Co-host only, live meeting only. An item closes no other way: a later wrap leaving it out does not close it, and an unclosed item stays open and keeps surfacing in get_room_context. Closing an item from another room returns item_not_found; closing one twice returns already_closed.', handler: toolCloseActionItem },
@@ -4392,7 +4496,7 @@ ${revoke}
 ${teamSection}
 <h2>Receipts</h2>
 <p class="muted" style="margin-top:0">Sharing a meeting with the people who were in it is one tap: each receipt's <strong>Guest copy</strong> is their takeaway, the same sealed record framed for a guest, the wrap and the agent's work, nothing they could not already see on the verify page.</p>
-${roomReceipts || '<p class="muted">No meetings yet, a receipt lands here after every meeting, verifiable by anyone.</p>'}<p class="muted">See a real receipt from a working call: <a href="/receipts/rcpt_b4c89138ad41">a client call where the agent checked the host's claim against the brief, live</a>.</p>${historyLine}${wrapSection}${ledgerSection}
+${roomReceipts || '<p class="muted">No meetings yet, a receipt lands here after every meeting, verifiable by anyone.</p>'}<p class="muted">See a real receipt from a live Convoco run: <a href="/receipts/rcpt_b933f2aa23d4">the host muted the agent mid-sentence, and it kept working</a>.</p>${historyLine}${wrapSection}${ledgerSection}
 <p class="muted">Approve an agent code at <a href="/device">the approval page</a>. Start a meeting by giving your agent any Zoom, Meet, or Teams link. Billing, refunds, and the PayPal route in full: <a href="/billing?room=${esc(room.slug)}">convoco.tech/billing</a>. Stuck on anything? Email <a href="mailto:support@convoco.tech">support@convoco.tech</a> and a human answers.</p>`;
       return send(res, 200, pageShell(`Convoco · your room ${room.slug}`, inner), 'html');
     }
@@ -5768,4 +5872,4 @@ ${wrapBlock}
   }
 }
 
-module.exports = { handleRequest, configure, store };
+module.exports = { handleRequest, configure, store, drainBackground };

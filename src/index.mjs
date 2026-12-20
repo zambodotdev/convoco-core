@@ -42,7 +42,7 @@
  */
 import serverPkg from './server.js';
 
-const { handleRequest, configure, store } = serverPkg;
+const { handleRequest, configure, store, drainBackground } = serverPkg;
 
 const pendingWrites = [];
 
@@ -228,7 +228,19 @@ export class ConvocoState {
       if (raw) { try { store.loadSnapshot(JSON.parse(raw)); } catch (_) { /* fresh state */ } }
       this.hydrated = true;
     }
-    return runCore(request, env);
+    const resp = await runCore(request, env);
+    /* Background jobs the handler registered (the post-end vendor
+     * harvest, Defect A fix) must outlive the response without
+     * queueing on this object's request chain — that queue is
+     * exactly what the harvest used to stall. waitUntil keeps the
+     * object alive for them; the jobs themselves interleave at
+     * their own awaits and mutate only through the store's
+     * synchronous save, so a chained request never sees torn
+     * state. */
+    if (typeof drainBackground === 'function') {
+      for (const p of drainBackground()) { try { this.state.waitUntil(p); } catch (_) { /* a job must never break a response */ } }
+    }
+    return resp;
   }
 }
 
@@ -443,6 +455,9 @@ export default {
       }
       await hydrateFromKV(env);
       const resp = await runCore(request, env);
+      if (ctx && typeof ctx.waitUntil === 'function' && typeof drainBackground === 'function') {
+        for (const p of drainBackground()) { try { ctx.waitUntil(p); } catch (_) { /* a job must never break a response */ } }
+      }
       if (armed && coreMiss(request, pathname, resp.status, resp.status === 404 ? await resp.clone().text() : '')) {
         const originRes = await fetchOrigin(env, request);
         if (originRes) {
