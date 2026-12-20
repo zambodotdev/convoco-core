@@ -384,7 +384,7 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
     verify_url: `${baseUrl}/receipts/${receiptId}`,
     guest_view: {
       url: `${baseUrl}/receipts/${receiptId}/guest`,
-      is: 'A guest-shaped rendering of this same sealed container, computed from the public fields of this container at read time, never a second artifact. It carries nothing this container does not already publish: the meeting title, platform and times, the host first name and agent label, the entries without their instruction internals (no instructed_by, instruction channel or line, or grade stamps), and the wrap under its own label, unchanged. Its verification state is this container\'s, recomputed the same way, so a copy that fails here fails there identically.',
+      is: 'A guest-shaped rendering of this same sealed container, computed from the public fields of this container at read time, never a second artifact. It carries nothing this container does not already publish: the meeting title, platform and times, the host first name and agent label, the entries with a plain source label beside each action (who called for it: on the host\'s instruction, with the channel where the full page shows one, or agent-claimed and not host-verified — the same provenance truth the full page renders) but without their instruction internals (no instructed_by value, no instruction line, no grade stamps), and the wrap under its own label, unchanged. Its verification state is this container\'s, recomputed the same way, so a copy that fails here fails there identically.',
     },
     how_to_verify: 'Every action in entries is committed by its own AER-1 receipt in aer1_receipts (same order). To verify one: base64-decode its canonical_bytes, recompute sha256 over the decoded bytes, and compare with its output_hash, or run the AER-1 reference verifier (verifyReceipt) on the receipt object; a valid receipt returns no failures. The verify_url page runs the same checks against the server copy. A receipt proves the recorded bytes were not changed after the fact; it does not prove the tool was correct. The coverage statement carries its own coverage_hash (sha256 over the canonical JSON of {covers, does_not_cover}); the verifier recomputes it whenever the field is present, so edited coverage words fail verification — containers sealed before the field existed carry no coverage_hash and are not checked for it.',
     free_meetings_left_after_this_one: freeMeetingsLeft,
@@ -396,13 +396,52 @@ function issueReceipt({ receiptId, room, meeting, log, freeMeetingsLeft, baseUrl
  * A projection of the public container, built ONLY from fields the
  * container itself publishes — a framing, not a new disclosure. The
  * entries lose their instruction internals (instructed_by,
- * instruction_channel, instruction_line, grade): a guest sees what
- * the agent did, not the host's private instruction lines. The wrap
- * rides under its own provenance label, unchanged. No host email, no
- * join_url, no token exists anywhere in a container, so none can
- * exist here; the guest-view test diffs this projection's field set
- * against the public container's and sweeps it for secrets anyway. */
+ * instruction_channel, instruction_line, grade): a guest never sees
+ * the host's private instruction lines. What each entry DOES carry
+ * is a derived source label (guestSourceLabel below): the same
+ * provenance truth the full verify page renders beside the action,
+ * in the guest page's plain words. The label is computed from the
+ * public fields at read time; the fields themselves never enter
+ * the projection. (Fix, 2026-12-19: the guest copy originally
+ * dropped the instruction-source caveats along with the internals —
+ * astra-fieldnotes counted five agent-claimed caveats on the full
+ * page of rcpt_a62fe91d2ec8 and zero on its guest copy. The caveats
+ * now ride on both copies; the internals stay host-side.) The wrap
+ * rides under its own provenance label, unchanged. No host email,
+ * no join_url, no token exists anywhere in a container, so none
+ * can exist here; the guest-view test diffs this projection's
+ * field set against the public container's (the one derived
+ * source_label excepted) and sweeps it for secrets anyway. */
 const GUEST_ENTRY_KEYS = ['ts', 'action', 'detail', 'target_url', 'result'];
+
+/** The guest copy's per-action source label: the provenance truth
+ * the full verify page renders for the same entry (its entryWho
+ * line, plus the channel it shows beside the host's line), restated
+ * in the guest page's plain words and derived at read time from the
+ * entry's public instruction fields. An agent-claimed step is never
+ * dressed as a host instruction — the (not host-verified) caveat
+ * rides verbatim — and a host-evidenced step says so, with the
+ * channel where the full page shows one (asked in chat, or said in
+ * the call). Service entries carry no label, exactly as the full
+ * page's timeline shows none. Legacy entries (minted before
+ * instruction_source existed) keep the full page's legacy reading. */
+function guestSourceLabel(e) {
+  if (!e || typeof e !== 'object') return '';
+  const by = String(e.instructed_by || '');
+  const src = e.instruction_source;
+  if (src === 'agent_claimed') return by.startsWith('agent') ? 'The agent’s own step' : `Agent-claimed instruction: ${by || 'the agent'} (not host-verified)`;
+  if (src === 'host_evidenced') {
+    const ch = e.instruction_channel === 'chat' ? ' · asked in chat'
+      : e.instruction_channel === 'transcript' ? ' · said in the call'
+      : e.instruction_channel ? ` · via ${e.instruction_channel}` : '';
+    return `On the host’s instruction${ch}`;
+  }
+  if (src === 'service') return '';
+  if (by === 'host') return 'On the host’s instruction';
+  if (by.startsWith('agent')) return 'The agent’s own step';
+  if (by) return `Instructed by: ${by}`;
+  return '';
+}
 const GUEST_WRAP_KEYS = ['kind', 'label', 'note', 'submitted_by', 'submitted_at', 'revision', 'wrap_hash', 'summary', 'decisions', 'action_items'];
 
 function guestProjection(r) {
@@ -420,7 +459,12 @@ function guestProjection(r) {
     // renders. The full name stays on the host's own verify page.
     host: hostFirstName(r),
     agent_label: r.agent_label,
-    entries: (Array.isArray(r.entries) ? r.entries : []).map((e) => pick(e, GUEST_ENTRY_KEYS)),
+    entries: (Array.isArray(r.entries) ? r.entries : []).map((e) => {
+      const entry = pick(e, GUEST_ENTRY_KEYS);
+      const label = guestSourceLabel(e);
+      if (label) entry.source_label = label;
+      return entry;
+    }),
   };
   if (r.wrap) g.wrap = pick(r.wrap, GUEST_WRAP_KEYS);
   g.verify_url = r.verify_url;
@@ -642,6 +686,7 @@ module.exports = {
   mintEntryReceipt,
   issueReceipt,
   guestProjection,
+  guestSourceLabel,
   hostFirstName,
   verifyAer1Receipt,
   verifyReceipt,
