@@ -1736,12 +1736,14 @@ async function toolGetEvents(ctx) {
 }
 async function toolShareScreen(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (m.status !== 'live') return { error: 'meeting_not_live' };
   const sh = await plumb(() => plumbing.share(m, capStr(ctx.params.source || '', 500))); if (sh.err) return sh.err;
   logTool(m, { action: 'shared', detail: `Shared screen: ${capStr(ctx.params.source || 'agent desktop', 500)}`, ...instructionStamp(ctx), result: 'on screen' });
   return { shared: true };
 }
 async function toolPostChat(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (m.status !== 'live') return { error: 'meeting_not_live' };
   const text = capStr(ctx.params.text || '', 8000);
   const pc = await plumb(() => plumbing.postChat(m, text)); if (pc.err) return pc.err; const r = pc.res;
   logTool(m, { action: 'posted_chat', detail: text, ...instructionStamp(ctx), result: 'posted' });
@@ -1749,6 +1751,7 @@ async function toolPostChat(ctx) {
 }
 async function toolPullUp(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (m.status !== 'live') return { error: 'meeting_not_live' };
   const shownUrl = capStr(ctx.params.url || '', 2048);
   const pu = await plumb(() => plumbing.pullUp(m, shownUrl)); if (pu.err) return pu.err;
   logTool(m, { action: 'pulled_up', detail: `Pulled up ${shownUrl}`, ...instructionStamp(ctx), target_url: shownUrl, result: 'on screen' });
@@ -1846,6 +1849,7 @@ function compareClaimToSource(claim, bodyText) {
 
 async function toolRunCheck(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (m.status !== 'live') return { error: 'meeting_not_live' };
   const claim = capStr(ctx.params.claim || '', 500);
   const sourceUrl = ctx.params.source_url ? capStr(ctx.params.source_url, 2048) : null;
   let out;
@@ -1907,6 +1911,7 @@ async function toolRunCheck(ctx) {
 }
 async function toolAdmitGuest(ctx) {
   const m = needMeeting(ctx); if (!m) return { error: 'meeting_not_found' };
+  if (m.status !== 'live') return { error: 'meeting_not_live' };
   const guest = capStr(ctx.params.guest || '', 200);
   const named = (m.expected_participants || []).some((n) => n.toLowerCase() === guest.toLowerCase());
   // Naming the guest is evidence only when the host's latest word on
