@@ -160,18 +160,21 @@ async function runCore(request, env) {
         const armed = Boolean(env && env.STATIC_ORIGIN) || Boolean(env && env.BASE_URL === 'https://convoco.tech');
         if (armed && coreMiss({ method: 'GET', headers: { get: () => null } }, u.pathname, inner.statusCode, inner.bodyOut)) {
           try {
+            /* Mirror fetchOrigin's call shape exactly (GET, the
+             * passthrough header, redirect 'follow', NO caller
+             * signal): the first deployed version forwarded
+             * run_check's redirect:'manual' + AbortSignal, and the
+             * live proof (rcpt_eeae0305a767) showed the check's 5s
+             * budget burning up inside this fetch — 'follow' lets
+             * the origin answer in one subrequest, and the
+             * caller's timeout semantics stay with the internal
+             * response on any failure. */
             const target = (env.STATIC_ORIGIN || u.origin) + u.pathname + u.search;
             const hdrs = new Headers((init && init.headers) || {});
             hdrs.set('x-convoco-passthrough', '1');
-            const originRes = await realFetch(target, { method: 'GET', headers: hdrs, redirect: (init && init.redirect) || 'follow', signal: init && init.signal });
+            const originRes = await realFetch(target, { method: 'GET', headers: hdrs, redirect: 'follow', signal: AbortSignal.timeout(4000) });
             if (originRes) return originRes;
-          } catch (e) {
-            /* The caller's own timeout firing mid-fetch keeps its
-             * meaning (the outer catch re-runs the real fetch with
-             * the aborted signal, which fails as an abort); any
-             * other origin failure keeps the internal response. */
-            if (init && init.signal && init.signal.aborted) throw e;
-          }
+          } catch (_) { /* origin unreachable: keep the internal response */ }
         }
         return new Response(inner.bodyOut, { status: inner.statusCode, headers: inner.headersOut });
       }
