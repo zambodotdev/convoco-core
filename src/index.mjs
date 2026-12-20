@@ -150,28 +150,25 @@ async function runCore(request, env) {
          * fallback (coreMiss -> fetchOrigin) lives in the outer
          * pipeline and never sees this inner response. On a core
          * miss, with the pass-through armed, fall back to the
-         * origin exactly as fetchOrigin does (STATIC_ORIGIN when
-         * set, else the public origin, which reaches the Pages
-         * origin without re-entering this Worker — the same
-         * behaviour the outer pass-through relies on). Disarmed
+         * origin — marked x-convoco-self-fetch so the pipeline
+         * serves it from the origin WITHOUT routing it into this
+         * Durable Object (see the self-fetch branch in
+         * fetchPipeline): a same-zone fetch issued from inside the
+         * DO otherwise re-enters the pipeline, queues on the DO
+         * chain behind this very request, and only a timeout
+         * frees it (proven live twice: rcpt_eeae0305a767 burned
+         * the caller's 5s abort queued; rcpt_05ec4c11cb6f burned
+         * this fetch's own 4s bound the same way). Disarmed
          * (local/test posture) the internal 404 stands, exactly as
          * before. An origin failure also falls back to the internal
          * response: the fallback can only improve the answer. */
         const armed = Boolean(env && env.STATIC_ORIGIN) || Boolean(env && env.BASE_URL === 'https://convoco.tech');
         if (armed && coreMiss({ method: 'GET', headers: { get: () => null } }, u.pathname, inner.statusCode, inner.bodyOut)) {
           try {
-            /* Mirror fetchOrigin's call shape exactly (GET, the
-             * passthrough header, redirect 'follow', NO caller
-             * signal): the first deployed version forwarded
-             * run_check's redirect:'manual' + AbortSignal, and the
-             * live proof (rcpt_eeae0305a767) showed the check's 5s
-             * budget burning up inside this fetch — 'follow' lets
-             * the origin answer in one subrequest, and the
-             * caller's timeout semantics stay with the internal
-             * response on any failure. */
             const target = (env.STATIC_ORIGIN || u.origin) + u.pathname + u.search;
             const hdrs = new Headers((init && init.headers) || {});
             hdrs.set('x-convoco-passthrough', '1');
+            hdrs.set('x-convoco-self-fetch', '1');
             const originRes = await realFetch(target, { method: 'GET', headers: hdrs, redirect: 'follow', signal: AbortSignal.timeout(4000) });
             if (originRes) return originRes;
           } catch (_) { /* origin unreachable: keep the internal response */ }
@@ -310,6 +307,11 @@ async function fetchOrigin(env, request) {
   const target = (env.STATIC_ORIGIN || u.origin) + u.pathname + u.search;
   const headers = new Headers(request.headers);
   headers.delete('host');
+  /* The self-fetch marker never rides to the origin: it is the
+   * pipeline's own signal (see fetchPipeline), and deleting it here
+   * is what keeps the origin subrequest from re-triggering the
+   * self-fetch branch on its way through. */
+  headers.delete('x-convoco-self-fetch');
   headers.set('x-convoco-passthrough', '1');
   try {
     return stampStaticHeaders(await fetch(target, { method: request.method, headers, redirect: 'follow' }));
@@ -401,6 +403,27 @@ export default {
     env = env || {};
     const run = (async () => {
       const pathname = new URL(request.url).pathname;
+      /* Self-fetch branch (S1 defect 1, final form, 2026-12-19):
+       * runCore's fetch wrapper marks its own-origin origin
+       * fallbacks with x-convoco-self-fetch. Such a request is
+       * served from the ORIGIN here, at the top of the pipeline,
+       * WITHOUT touching the Durable Object: a same-zone fetch
+       * issued from inside the DO re-enters this pipeline and
+       * would queue on the DO chain behind the very request
+       * waiting on it (proven live twice, rcpt_eeae0305a767 and
+       * rcpt_05ec4c11cb6f — the check burned its whole timeout
+       * queued, then fell back to the core's 404). fetchOrigin
+       * deletes the marker from its own subrequest, so this
+       * branch cannot loop. Scope mirrors the wrapper's
+       * interception (GET, never /api/*, never /mcp): what it can
+       * serve is the public static site's bytes, the same content
+       * the coreMiss pass-through serves any caller. */
+      const envArmed = Boolean(env.STATIC_ORIGIN) || env.BASE_URL === 'https://convoco.tech';
+      if (envArmed && request.method === 'GET' && request.headers.get('x-convoco-self-fetch') === '1'
+        && !pathname.startsWith('/api/') && pathname !== '/mcp') {
+        const originRes = await fetchOrigin(env, request);
+        if (originRes) return originRes;
+      }
       const armed = passthroughArmed(env, request);
       if (armed && staticFirst(request, pathname)) {
         const originRes = await fetchOrigin(env, request);
